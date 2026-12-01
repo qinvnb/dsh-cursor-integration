@@ -106,33 +106,43 @@ export class CursorTransport {
       }
       throw new ProviderError('CONTINUATION_UNAVAILABLE','Native continuation state was lost or expired');
     }
-    if (session.identity!==bridgeIdentity(request)) throw new ProviderError('CONTINUATION_IDENTITY_MISMATCH','Continuation configuration changed');
-    if (session.busy) throw new ProviderError('CONTINUATION_BUSY','Continuation already in use');
-    const history=stableHistory(request.messages);
-    const prefix=history.slice(0,session.prefix.length);
-    const changed=historyIdentity(prefix)!==session.prefixHash;
-    const pruned=changed&&isPrunedHistory(session.prefix,prefix);
-    if (pruned) session.historyPruned=true;
-    if (session.ended || changed&&!pruned) {
+    if (session.sessionId !== request.sessionId || session.request?.purpose !== request.purpose) {
+      throw new ProviderError('CONTINUATION_IDENTITY_MISMATCH', 'Continuation configuration changed');
+    }
+    if (session.busy) throw new ProviderError('CONTINUATION_BUSY', 'Continuation already in use');
+    const identityChanged = session.identity !== bridgeIdentity(request);
+    const history = stableHistory(request.messages);
+    const prefix = history.slice(0, session.prefix.length);
+    const changed = historyIdentity(prefix) !== session.prefixHash;
+    const pruned = changed && isPrunedHistory(session.prefix, prefix);
+    if (pruned) session.historyPruned = true;
+    if (session.ended || (changed && !pruned) || identityChanged) {
+      const historyRebuild = session.ended || (changed && !pruned);
       for (const call of session.pendingCalls) {
-        const calls=request.messages.flatMap(m=>m.role==='assistant'?m.content:[])
-          .filter(p=>p.type==='tool-call'&&p.id===call.id);
-        const results=request.messages.filter(m=>m.role==='tool'&&m.toolCallId===call.id);
-        if (calls.length!==1||results.length!==1||calls[0].name!==call.name||calls[0].arguments!==call.arguments) {
-          throw new ProviderError('TOOL_RESULT_MISMATCH','Recovery requires the exact persisted call and result');
+        const calls = request.messages.flatMap(m => m.role === 'assistant' ? m.content : [])
+          .filter(p => p.type === 'tool-call' && p.id === call.id);
+        const results = request.messages.filter(m => m.role === 'tool' && m.toolCallId === call.id);
+        if (calls.length !== 1 || results.length !== 1 || calls[0].name !== call.name || calls[0].arguments !== call.arguments) {
+          throw new ProviderError('TOOL_RESULT_MISMATCH', 'Recovery requires the exact persisted call and result');
         }
       }
       this.expire(request.continuation);
       clearTimeout(session.recoveryTimer);
       session.controller.abort();
-      await session.done;await session.dispose();
-      this.check(request.apiKey,request.signal);
-      const original=typeof request.prompt==='function'?request.prompt():request.prompt;
-      const text=(typeof original==='string'?original:original.text)+
-        '\nRecovery task: Tool results are authoritative. Explain completed results and remaining work. Do not execute or request any tools or repeat completed commands.';
-      this.onPath(request.sessionId,'按已保存的工具结果重建');
-      const recovered=this.start({...request,tools:[],prompt:typeof original==='string'?text:{...original,text}});
-      this.submittedRequest(request.continuation,request,recovered);
+      await session.done; await session.dispose();
+      this.check(request.apiKey, request.signal);
+      const original = typeof request.prompt === 'function' ? request.prompt() : request.prompt;
+      const suffix = historyRebuild
+        ? '\nRecovery task: Tool results are authoritative. Explain completed results and remaining work. Do not execute or request any tools or repeat completed commands.'
+        : '\nRecovery note: Model, tools, or system configuration changed while host tools were running. Persisted tool results in the conversation history are authoritative and already completed. Do not repeat completed tool calls; continue the remaining work with the current configuration.';
+      const text = (typeof original === 'string' ? original : original.text) + suffix;
+      this.onPath(request.sessionId, historyRebuild ? '按已保存的工具结果重建' : '配置已变化，按已保存历史重建');
+      const recovered = this.start({
+        ...request,
+        ...(historyRebuild ? { tools: [] } : {}),
+        prompt: typeof original === 'string' ? text : { ...original, text },
+      });
+      this.submittedRequest(request.continuation, request, recovered);
       return recovered;
     }
     const ids=session.pendingCalls.map(call=>call.id);

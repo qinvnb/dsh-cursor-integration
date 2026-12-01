@@ -62,6 +62,7 @@ const messagePhrases = [
   [/service unavailable|bad gateway|gateway timeout/i, 'service_unavailable'],
   [/\boverloaded\b|high demand/i, 'overloaded'],
   [/context.?(?:window|length)|prompt.?is.?too.?long|too many tokens/i, 'context_too_long'],
+  [/refused to serve this request based on the content|content.?policy|safety.?policy|violates?.+policy/i, 'content_policy'],
   [/repeated resume attempts made no progress|Agent stopped retrying/i, 'resume_no_progress'],
 ];
 
@@ -149,6 +150,7 @@ const rateLimitFacts = new Set([
   'FREE_USER_USAGE_LIMIT', 'FREE_USER_RATE_LIMIT_EXCEEDED', 'API_KEY_RATE_LIMIT',
   'GENERIC_RATE_LIMIT_EXCEEDED', 'OPENAI_RATE_LIMIT_EXCEEDED',
 ]);
+const contentPolicyFacts = new Set(['CONTENT_POLICY', 'content_policy']);
 const authFacts = new Set([
   'HTTP 401', 'HTTP 403', 'AuthenticationError', 'unauthenticated', 'permission_denied',
   'BAD_API_KEY', 'BAD_USER_API_KEY', 'NOT_LOGGED_IN', 'UNAUTHORIZED',
@@ -195,6 +197,7 @@ export function describeRunFailure(error, status) {
     return new ProviderError('CURSOR_CONNECTION_STALLED', 'Cursor model stream stalled while streaming. Completed tool actions must not be replayed automatically.', recognized);
   }
   if (has(rateLimitFacts)) return new ProviderError('CURSOR_RATE_LIMITED', 'Cursor model stream rate limited or quota exceeded' + suffix + '.', recognized);
+  if (has(contentPolicyFacts)) return new ProviderError('CURSOR_CONTENT_POLICY', 'Cursor 上游模型基于内容安全策略拒绝了本次请求' + suffix + '。可切换模型或调整内容后重试。', recognized);
   if (has(authFacts)) return new ProviderError('CURSOR_AUTH_FAILED', 'Cursor authentication or permission check failed' + suffix + '.', recognized);
   if (has(contextLimitFacts)) return new ProviderError('CURSOR_CONTEXT_TOO_LONG', 'Cursor request exceeded context or payload limits' + suffix + '.', recognized);
   if (has(runTimeoutFacts)) return new ProviderError('CURSOR_NETWORK_TIMEOUT', 'Cursor model stream timed out' + suffix + '. Check the Cursor proxy connection and try again.', recognized);

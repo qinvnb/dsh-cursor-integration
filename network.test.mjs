@@ -165,6 +165,14 @@ test('sdkCreateDiagnostic and describeRunFailure classify run.wait errors withou
   const noProgress = describeRunFailure({ message: 'Agent turn stopped after repeated resume attempts made no progress' }, 'error');
   assert.equal(noProgress.code, 'CURSOR_CONNECTION_RESET');
   assert.deepEqual(noProgress.facts, ['resume_no_progress']);
+
+  const policyRefusal = describeRunFailure({ message: 'Unauthorized request. The provider refused to serve this request based on the content' }, 'error');
+  assert.equal(policyRefusal.code, 'CURSOR_CONTENT_POLICY');
+  assert.deepEqual(policyRefusal.facts, ['content_policy']);
+
+  const policyType = describeRunFailure({ displayInfo: { inferenceRequestErrorType: 'CONTENT_POLICY' } }, 'error');
+  assert.equal(policyType.code, 'CURSOR_CONTENT_POLICY');
+  assert.deepEqual(policyType.facts, ['CONTENT_POLICY']);
 });
 
 test('summarizeUnrecognizedError redacts sensitive values and caps summary length', () => {

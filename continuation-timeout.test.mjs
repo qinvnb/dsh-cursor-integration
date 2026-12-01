@@ -353,3 +353,44 @@ test('HTTP 200 response headers pause the retry window timer while still boundin
       {code:'CURSOR_RETRY_EXHAUSTED'});
   } finally {await resetLoop.close();}
 });
+
+test('mid-turn model or tool configuration changes rebuild smoothly from saved history without replaying tools',async()=>{
+  const seen={creates:0,tools:0,disposes:0,models:[],prompts:[]};
+  const paths=[];
+  const sdk={JsonlLocalAgentStore:class{},Agent:{create:async options=>{
+    const index=++seen.creates;
+    seen.models.push(options.model.id);
+    return {
+      send:async prompt=>({
+        stream:async function*(){
+          seen.prompts.push(typeof prompt==='string'?prompt:prompt.text);
+          if(index===1){
+            seen.tools++;
+            await options.local.customTools.work.execute({},{toolCallId:'one'});
+          }
+          yield answer;
+        },
+        wait:async()=>({status:'finished'}),
+      }),
+      async [Symbol.asyncDispose](){seen.disposes++;},
+    };
+  }}};
+  const transport=new CursorTransport({
+    loadSDK:async()=>sdk,timeoutMs:5000,
+    onPath:(_id,label)=>paths.push(label),
+  });
+  const base={apiKey:'fixture',sessionId:'s-rebuild',model:{id:'model-a'},messages:[user('work')],prompt:'work',
+    tools:[{name:'work',parameters:{}}],validate:()=>true};
+  try {
+    const next=await pending(transport,base);
+    await assert.rejects(read(transport,{...next,sessionId:'other-session'}),{code:'CONTINUATION_IDENTITY_MISMATCH'});
+    const rebuilt=await read(transport,{...next,model:{id:'model-b'},tools:[{name:'work',parameters:{}},{name:'extra',parameters:{}}]});
+    assert.ok(rebuilt.some(e=>e.type==='text'&&e.text==='done'));
+    assert.equal(seen.creates,2);
+    assert.equal(seen.tools,1);
+    assert.equal(seen.disposes,1);
+    assert.deepEqual(seen.models,['model-a','model-b']);
+    assert.ok(paths.includes('配置已变化，按已保存历史重建'));
+    assert.match(seen.prompts[1],/Do not repeat completed tool calls/);
+  } finally {await transport.close();}
+});

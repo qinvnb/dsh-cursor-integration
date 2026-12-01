@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {LlmAdapter,LlmError} from '@deepseek-ai/dsh-llm';
-import {defineAdapter} from './src/adapter.js';
+import {defineAdapter, toDshFailure} from './src/adapter.js';
 import {ProviderError} from './src/provider.js';
 
 const user=text=>({role:'user',content:[{type:'text',text}]});
@@ -157,4 +157,22 @@ test('empty DSH retry trigger unpins failed continuation without replaying tools
   await collect(adapter.stream({model:'claude',messages:[user('explain foo'),retryMarker],sessionId:'s-step1-retry'}));
   assert.match(seen[1].prompt,/explain foo/);
   assert.doesNotMatch(seen[1].prompt,/No new user request/);
+});
+
+test('toDshFailure maps continuation mismatches and content-policy refusals to DSH-continuable codes', () => {
+  const mismatch = toDshFailure('CONTINUATION_IDENTITY_MISMATCH', 'Continuation configuration changed');
+  assert.equal(mismatch.code, 'TRANSPORT');
+  assert.match(mismatch.message, /CONTINUATION_IDENTITY_MISMATCH/);
+
+  const unavail = toDshFailure('CONTINUATION_UNAVAILABLE', 'Native continuation state was lost or expired');
+  assert.equal(unavail.code, 'TRANSPORT');
+  assert.match(unavail.message, /CONTINUATION_UNAVAILABLE/);
+
+  const directPolicy = toDshFailure('CURSOR_CONTENT_POLICY', 'Content policy refusal');
+  assert.equal(directPolicy.code, 'SERVER');
+  assert.match(directPolicy.message, /CURSOR_CONTENT_POLICY/);
+
+  const contPolicy = toDshFailure('CONTINUATION_FAILED', 'Cursor continuation failed (CURSOR_CONTENT_POLICY)', 'CURSOR_CONTENT_POLICY');
+  assert.equal(contPolicy.code, 'SERVER');
+  assert.match(contPolicy.message, /CONTINUATION_FAILED/);
 });
