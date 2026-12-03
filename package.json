@@ -1,6 +1,6 @@
 {
   "name": "dsh-cursor-integration",
-  "version": "0.1.38",
+  "version": "0.2.1",
   "type": "module",
   "license": "MIT",
   "description": "Cursor SDK integration for DSH with account scheduling, usage, scoped networking and persistent conversations.",
@@ -38,7 +38,7 @@
     "locale"
   ],
   "dependencies": {
-    "@cursor/sdk": "1.0.40",
+    "@cursor/sdk": "1.5.3",
     "ajv": "8.20.0",
     "zod": "4.6.7",
     "undici": "7.30.1"
@@ -59,8 +59,14 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test *.test.mjs",
-    "check": "npm test && npm run build",
+    "test": "npm run test:unit && npm run test:adversarial",
+    "test:unit": "node --test *.test.mjs",
+    "test:adversarial": "node --test --test-concurrency=4 adversarial-tests/*.test.mjs",
+    "bench:list": "node bench/run.mjs --list",
+    "bench:mock": "node bench/run.mjs --mode mock --arms C,D",
+    "bench:live": "node bench/run.mjs --mode live",
+    "bench:test": "node --test bench/bench.test.mjs",
+    "check": "npm test && npm run bench:test && npm run build",
     "pack:check": "npm pack --dry-run"
   },
   "author": "qinvnb",

@@ -111,8 +111,8 @@ test('failures after visible output, during tool continuation, or after CURSOR_R
   assert.match(exFailure.message,/CURSOR_RETRY_EXHAUSTED/);
 });
 
-test('adapter disables DSH automatic retries and keeps non-recoverable failures out of continuation whitelist',async()=>{
-  const nonContinuable=['CURSOR_AUTH_FAILED','CURSOR_CONTEXT_TOO_LONG','INVALID_ARGUMENTS'];
+test('adapter disables DSH automatic retries, maps context overflow to CONTEXT_WINDOW_EXCEEDED, and keeps non-recoverable failures out of continuation whitelist',async()=>{
+  const nonContinuable=['CURSOR_AUTH_FAILED','INVALID_ARGUMENTS'];
   for (const code of nonContinuable) {
     const {adapter}=setup(async function*(){
       throw new ProviderError(code,'terminal error');
@@ -121,6 +121,20 @@ test('adapter disables DSH automatic retries and keeps non-recoverable failures 
     const events=await collect(adapter.stream({model:'claude',messages:[user('hi')],sessionId:'nc-'+code}));
     assert.equal(events.find(e=>e.type==='finish').reason.failure.code,code);
   }
+  const overflow=setup(async function*(){
+    throw new ProviderError('CURSOR_CONTEXT_TOO_LONG','context limit exceeded');
+  });
+  const overflowEvents=await collect(overflow.adapter.stream({model:'claude',messages:[user('hi')],sessionId:'nc-overflow'}));
+  const overflowFailure=overflowEvents.find(e=>e.type==='finish').reason.failure;
+  assert.equal(overflowFailure.code,'CONTEXT_WINDOW_EXCEEDED');
+  assert.match(overflowFailure.message,/CURSOR_CONTEXT_TOO_LONG/);
+
+  const contOverflow=setup(async function*(){
+    throw new ProviderError('CONTINUATION_FAILED','overflow during continuation',[],'CURSOR_CONTEXT_TOO_LONG');
+  });
+  const contOverflowEvents=await collect(contOverflow.adapter.stream({model:'claude',messages:[user('hi')],sessionId:'nc-cont-overflow'}));
+  assert.equal(contOverflowEvents.find(e=>e.type==='finish').reason.failure.code,'CONTEXT_WINDOW_EXCEEDED');
+
   const contInvalid=setup(async function*(){
     throw new ProviderError('CONTINUATION_FAILED','invalid args',[],'INVALID_ARGUMENTS');
   });

@@ -21,11 +21,15 @@ const statusCode = value => (typeof value === 'number' || typeof value === 'stri
 const grpcCode = value => typeof value === 'string' && /^(?:[0-9]|1[0-6])$/.test(value) ? Number(value) : undefined;
 const providerCodes = new Set([
   'ABORTED', 'TIMEOUT', 'CURSOR_RATE_LIMITED', 'CURSOR_AUTH_FAILED', 'CURSOR_SERVICE_FAILED',
-  'CURSOR_CONTEXT_TOO_LONG', 'CURSOR_RESUME_FAILED', 'CURSOR_RETRY_EXHAUSTED', 'CURSOR_SDK_ERROR',
+  'CURSOR_CONTEXT_TOO_LONG', 'CONTEXT_WINDOW_EXCEEDED', 'CURSOR_MAX_MODE_REQUIRED',
+  'CURSOR_RESUME_FAILED', 'CURSOR_RETRY_EXHAUSTED', 'CURSOR_SDK_ERROR',
   'CURSOR_NETWORK_TIMEOUT', 'CURSOR_CONNECTION_RESET', 'CURSOR_CONNECTION_UNAVAILABLE', 'CURSOR_CONNECTION_STALLED',
   'CURSOR_CONTENT_POLICY', 'INVALID_ARGUMENTS', 'NATIVE_TOOL_BLOCKED', 'SDK_RUN_FAILED', 'SYSTEM_PROMPT_REJECTED',
 ]);
+const safeToken = value => typeof value === 'string' && /^[A-Za-z0-9._:@/<-]{1,96}$/.test(value) ? value : undefined;
+const safeInt = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 const sessionTag = value => createHash('sha256').update(value).digest('hex').slice(0, 16);
+const accountTag = value => typeof value === 'string' && value ? createHash('sha256').update('acct:' + value).digest('hex').slice(0, 12) : undefined;
 
 export function currentRequestDiagnostics() { return scope.getStore(); }
 
@@ -154,8 +158,25 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
     return [topic, listener];
   });
 
+  function sanitizeTurnMeta(meta) {
+    if (!meta || typeof meta !== 'object') return {};
+    const out = {};
+    const model = safeToken(meta.model);
+    if (model) out.model = model;
+    const effort = safeToken(meta.reasoningEffort);
+    if (effort) out.reasoningEffort = effort;
+    if (typeof meta.maxMode === 'boolean') out.maxMode = meta.maxMode;
+    const contextWindow = safeInt(meta.contextWindow);
+    if (contextWindow !== undefined) out.contextWindow = contextWindow;
+    const catalogMaxContext = safeInt(meta.catalogMaxContext);
+    if (catalogMaxContext !== undefined) out.catalogMaxContext = catalogMaxContext;
+    const acct = accountTag(meta.accountRef);
+    if (acct) out.account = acct;
+    return out;
+  }
+
   return {
-    async run(sessionId, route, action, agentHttpProtocol, hooks) {
+    async run(sessionId, route, action, agentHttpProtocol, hooks, meta) {
       if (!active || typeof sessionId !== 'string' || !sessionId) return action();
       const id = randomUUID();
       const session = sessionTag(sessionId);
@@ -167,7 +188,62 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
         proxyFailure(stage, error, status) {
           turn.record('proxy_error', { stage, http: statusCode(status), facts: error && sdkCreateDiagnostic(error) });
         },
-        result(status, phase, run, result, error, cause) {
+        lifecycle(fields = {}) {
+          turn.record('session_lifecycle', {
+            action: safeToken(fields.action),
+            recoveryMode: safeToken(fields.recoveryMode),
+            reasonCode: safeToken(fields.reasonCode),
+            ...(typeof fields.updatedTools === 'boolean' ? { updatedTools: fields.updatedTools } : {}),
+            ...(typeof fields.updatedModel === 'boolean' ? { updatedModel: fields.updatedModel } : {}),
+            ...(typeof fields.updatedWorkspace === 'boolean' ? { updatedWorkspace: fields.updatedWorkspace } : {}),
+            ...(typeof fields.hasImages === 'boolean' ? { hasImages: fields.hasImages } : {}),
+          });
+        },
+        connectionState(state) {
+          if (!state || typeof state !== 'object') return;
+          turn.record('connection_state', {
+            state: safeToken(state.state),
+            attempt: safeInt(state.attempt),
+            errorClass: safeToken(state.trigger?.errorClass),
+            ...(typeof state.trigger?.stallAborted === 'boolean' ? { stallAborted: state.trigger.stallAborted } : {}),
+          });
+        },
+        sdkCompaction(fields = {}) {
+          turn.record('sdk_compaction', {
+            status: safeToken(fields.status),
+            ...(typeof fields.fallback === 'boolean' ? { fallback: fields.fallback } : {}),
+          });
+        },
+        accountSwitch(fields = {}) {
+          turn.record('account_switch', {
+            reason: safeToken(fields.reason),
+            fromAccount: accountTag(fields.fromAccount),
+            toAccount: accountTag(fields.toAccount),
+          });
+        },
+        degradation(fields = {}) {
+          turn.record('capability_degradation', {
+            kind: safeToken(fields.kind),
+            detail: safeToken(fields.detail),
+          });
+        },
+        toolBatch(fields = {}) {
+          turn.record('tool_batch', {
+            count: safeInt(fields.count),
+            expected: safeInt(fields.expected),
+            coalesceMs: safeInt(fields.coalesceMs),
+          });
+        },
+        modelCallUsage(fields = {}) {
+          turn.record('model_call_usage', {
+            promptTokens: safeInt(fields.promptTokens),
+            outputTokens: safeInt(fields.outputTokens),
+            cacheReadTokens: safeInt(fields.cacheReadTokens),
+            cacheWriteTokens: safeInt(fields.cacheWriteTokens),
+            reasoningTokens: safeInt(fields.reasoningTokens),
+          });
+        },
+        result(status, phase, run, result, error, cause, summary) {
           const facts = result?.error !== undefined ? sdkCreateDiagnostic(result.error)
             : result && result.status !== 'finished' && status === 'error' ? ['missing_result_error']
             : error instanceof ProviderError && error.facts?.length ? [...error.facts]
@@ -182,10 +258,16 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
             code: error instanceof ProviderError && providerCodes.has(error.code) ? error.code : undefined,
             facts,
             ...(unrecognizedSummary ? { unrecognizedSummary } : {}),
+            ...(summary?.sdkPromptTokens !== undefined ? { sdkPromptTokens: safeInt(summary.sdkPromptTokens) } : {}),
+            ...(summary?.modelCallCount !== undefined ? { modelCallCount: safeInt(summary.modelCallCount) } : {}),
+            ...(summary?.sdkSummaries !== undefined ? { sdkSummaries: safeInt(summary.sdkSummaries) } : {}),
+            ...(summary?.toolCallsDispatched !== undefined ? { toolCallsDispatched: safeInt(summary.toolCallsDispatched) } : {}),
+            ...(summary?.parallelBatches !== undefined ? { parallelBatches: safeInt(summary.parallelBatches) } : {}),
+            ...(summary?.maxBatchSize !== undefined ? { maxBatchSize: safeInt(summary.maxBatchSize) } : {}),
           });
         },
       };
-      turn.record('turn_start', { agentHttpProtocol });
+      turn.record('turn_start', { agentHttpProtocol, ...sanitizeTurnMeta(meta) });
       try { return await scope.run(turn, action, turn); }
       finally { turn.active = false; }
     },

@@ -32,7 +32,8 @@ function modelCapabilities(row) {
   const toggle=control?.id==='thinking'&&control.values.every(value=>['true','false'].includes(value.id));
   const reasoning=toggle?'推理可开关':control?'推理 '+control.values.map(value=>value.name).join(' / '):'目录未提供可选推理档位';
   const context=row.maxContext?'目录上限 '+row.maxContext.toLocaleString()+' Token':'Cursor 未公布上下文容量';
-  return h('small',null,context+' · '+reasoning);
+  const extras=[row.fastSupported?'Fast':null,row.maxModeSupported?'Max Mode':null].filter(Boolean).join(' · ');
+  return h('small',null,context+' · '+reasoning+(extras?' · '+extras:''));
 }
 export function CompactionControl({api}) {
   const [snapshot,setSnapshot]=React.useState(null),[draft,setDraft]=React.useState(null),[notice,setNotice]=React.useState(''),[busy,setBusy]=React.useState(false);
@@ -280,7 +281,8 @@ export function mountSettings(ctx) {
               h('input',{type:'checkbox',disabled:disabled||type==='text',checked:type==='text'||row.inputModalities?.includes('image')===true,
                 onChange:event=>editModel(row.id,{inputModalities:event.target.checked?['text','image']:['text']})}),
               type==='text'?'文字':'图片')),
-            h('label',null,h('input',{type:'checkbox',disabled,checked:row.fast===true,onChange:event=>editModel(row.id,{fast:event.target.checked})}),'Fast')),
+            h('label',null,h('input',{type:'checkbox',disabled,checked:row.fast===true,onChange:event=>editModel(row.id,{fast:event.target.checked})}),'Fast'),
+            h('label',null,h('input',{type:'checkbox',disabled,checked:row.maxMode===true,onChange:event=>editModel(row.id,{maxMode:event.target.checked||undefined})}),'Max Mode')),
           !row.inputModalities?h('small',null,'图片能力未声明，当前按文字处理。'):null,
           h('div',{className:'ci-inline'},h('button',{type:'button',disabled,
             onClick:()=>{change({models:config.models.filter(model=>model.id!==row.id)});setExpandedModel(null);}},'移除')),

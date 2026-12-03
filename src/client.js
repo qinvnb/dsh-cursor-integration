@@ -20233,6 +20233,9 @@ body:has(.dcp-cursor-context) [data-dsh-claude-context-meter],body:has(.dcp-curs
 .dcp-context-label{font-weight:500}.cu-context-cap{color:var(--dsw-alias-label-tertiary)}
 .dcp-context-heading{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500}.dcp-context-heading svg{color:var(--dsw-alias-label-secondary)}
 .dcp-context-row{display:grid;grid-template-columns:minmax(100px,1fr) auto 62px;gap:8px;padding:6px 0;align-items:center}.dcp-context-row>span:last-child{text-align:right}
+.dcp-context-track{display:flex;height:4px;background:var(--dsw-alias-bg-skeleton);border-radius:var(--dsw-radius-sm,4px);overflow:hidden;margin:2px 0 6px}
+.dcp-context-track>span{height:100%;flex:none}
+.dcp-context-track>span.cu-track-fill{background:currentColor}
 .dcp-context-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
 .dcp-context-note{font-size:12px;line-height:18px;margin-top:8px;color:var(--dsw-alias-label-tertiary)}
 .cu-bar{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:2px 6px;flex-basis:100%;width:100%;min-height:26px;padding:1px 4px;box-sizing:border-box;color:var(--dsw-alias-label-secondary)}
@@ -20240,6 +20243,8 @@ body:has(.dcp-cursor-context) [data-dsh-claude-context-meter],body:has(.dcp-curs
 .cu-pill-error,.cu-pill-icon-error{color:var(--dsw-alias-state-error-primary,#c44942)}
 .cu-quota-group{padding-top:8px;border-top:.5px solid var(--dsw-alias-border-l2);margin-top:6px}
 .cu-quota-group:first-of-type{border-top:0;padding-top:0;margin-top:0}
+.cu-quota-title{display:inline-flex;align-items:center;gap:6px}
+.cu-quota-group .cu-track{margin:4px 0}
 .cu-status-row,.cu-quota-row{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 8px;flex-basis:100%;width:100%;min-height:26px;padding:3px 8px;box-sizing:border-box;color:var(--dsw-alias-label-secondary);font:inherit;line-height:inherit}
 .cu-status-label{font-weight:500;flex:none;color:var(--dsw-alias-label-secondary)}
 .cu-status-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;font-size:16px;line-height:1;color:var(--dsw-alias-label-secondary)}
@@ -20269,7 +20274,7 @@ body:has(.dcp-cursor-context) [data-dsh-claude-context-meter],body:has(.dcp-curs
 .cu-card{display:flex;flex-direction:column;gap:12px;padding:16px;border:.5px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l3));border-radius:var(--dsw-radius-xl,12px);background:var(--dsw-alias-settings-card-fill)}
 .cu-sub{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}.cu-tag{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .cu-meter{padding:4px 0 8px}.cu-meter+.cu-meter{border-top:.5px solid var(--dsw-alias-border-l2);padding-top:12px}.cu-meter b{font-weight:500;font-variant-numeric:tabular-nums}
-.cu-track{height:4px;background:var(--dsw-alias-bg-skeleton);border-radius:var(--dsw-radius-sm);overflow:hidden;margin:8px 0}.cu-track>div{height:100%;background:var(--dsw-alias-button-info-fill);border-radius:inherit}.cu-track>div.cu-exhausted{background:var(--dsw-alias-label-tertiary)}
+.cu-track{height:4px;background:var(--dsw-alias-bg-skeleton);border-radius:var(--dsw-radius-sm);overflow:hidden;margin:8px 0}.cu-track>div{height:100%;background:var(--dsw-alias-button-info-fill);border-radius:inherit}.cu-track>div.cu-track-fill{background:currentColor}.cu-track>div.cu-exhausted{background:var(--dsw-alias-label-tertiary)}
 .cu-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:8px 0}.cu-stat{display:flex;flex-direction:column;gap:2px;min-width:0}.cu-stat>span,.cu-stat small{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}.cu-stat strong{font-size:14px;font-weight:500;line-height:22px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .cu-root button,.cu-root select{font:inherit;color:var(--dsw-alias-label-primary);background:transparent;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);height:32px;padding:0 12px;cursor:pointer}.cu-root button:hover,.cu-root select:hover{background:var(--dsw-alias-interactive-bg-hover)}.cu-root select{font-size:12px;max-width:130px}.cu-root select option{background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}.cu-root button:disabled{opacity:.5;cursor:default}.cu-root button:focus-visible,.cu-root select:focus-visible,.cu-pill:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 .cu-notice{color:var(--dsw-alias-state-error-primary);font-size:12px}.cu-models{border-top:.5px solid var(--dsw-alias-border-l2);padding-top:8px}.cu-models>div{padding:4px 0;flex-wrap:wrap}.cu-root a{color:inherit;text-decoration:none}.cu-root a:hover{color:var(--dsw-alias-label-primary)}
@@ -20325,7 +20330,9 @@ var h2 = import_react3.default.createElement;
 var compactNumber = (n) => n >= 1e6 ? (n / 1e6).toFixed(n % 1e6 ? 1 : 0) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n < 1e4 ? 1 : 0) + "K" : String(n);
 function ContextPill({ route, breakdown }) {
   if (route?.provider !== "cursor") return null;
-  const used = breakdown ? breakdown.systemTokens + breakdown.toolsTokens + breakdown.messageTokens : void 0;
+  const estimated = breakdown ? breakdown.systemTokens + breakdown.toolsTokens + breakdown.messageTokens : void 0;
+  const sdkPrompt = Number.isFinite(route?.sdkPromptTokens) && route.sdkPromptTokens > 0 ? route.sdkPromptTokens : void 0;
+  const used = sdkPrompt ?? estimated;
   const capacity = route.contextWindow;
   const known = Number.isFinite(used) && Number.isFinite(capacity) && capacity > 0;
   const ratio = known ? used / capacity * 100 : void 0;
@@ -20336,10 +20343,10 @@ function ContextPill({ route, breakdown }) {
     { name: "\u5DE5\u5177\u5B9A\u4E49", tokens: breakdown?.toolsTokens, color: "#0d9488" },
     { name: "\u5BF9\u8BDD\u6D88\u606F", tokens: breakdown?.messageTokens, color: "#3b82f6" }
   ];
-  const percentage = (n) => known ? (n / capacity * 100).toLocaleString(void 0, { maximumFractionDigits: 2 }) + "%" : "\u2014";
+  const percentage = (n) => known && Number.isFinite(n) ? (n / capacity * 100).toLocaleString(void 0, { maximumFractionDigits: 2 }) + "%" : "\u2014";
   let offset = 0;
   const segments = parts.map((part) => {
-    const length = known ? Math.min(Math.max(0, part.tokens / capacity), Math.max(0, 1 - offset)) * 43.9823 : 0;
+    const length = known && Number.isFinite(part.tokens) ? Math.min(Math.max(0, part.tokens / capacity), Math.max(0, 1 - offset)) * 43.9823 : 0;
     const arc = h2("circle", {
       key: part.name,
       cx: 10,
@@ -20355,13 +20362,22 @@ function ContextPill({ route, breakdown }) {
     offset += length / 43.9823;
     return arc;
   });
+  let barOffset = 0;
+  const barSegments = parts.map((part) => {
+    const width = known && Number.isFinite(part.tokens) ? Math.min(Math.max(0, part.tokens / capacity * 100), Math.max(0, 100 - barOffset)) : 0;
+    barOffset += width;
+    return width > 0 ? h2("span", { key: part.name, style: { width: width + "%", background: part.color } }) : null;
+  });
+  const sdkPct = known && sdkPrompt !== void 0 ? Math.max(0, Math.min(100, sdkPrompt / capacity * 100)) : void 0;
+  const sdkTone = sdkPct !== void 0 ? sdkPct >= 95 ? "danger" : sdkPct >= 80 ? "warn" : "api" : "api";
+  const estPct = known && Number.isFinite(estimated) ? Math.max(0, Math.min(100, estimated / capacity * 100)) : void 0;
   return h2(
     "span",
     { className: "dcp-cursor-context" },
     h2(
       Popup,
       {
-        label: "\u5C55\u5F00\u672C\u5730\u4E0A\u4E0B\u6587\u660E\u7EC6\uFF1A" + label,
+        label: "\u5C55\u5F00\u4E0A\u4E0B\u6587\u660E\u7EC6\uFF1A" + label,
         trigger: [
           h2(
             "svg",
@@ -20377,7 +20393,22 @@ function ContextPill({ route, breakdown }) {
         "div",
         null,
         h2("strong", { className: "dcp-context-heading" }, h2(Icon, { name: "chart" }), "\u4E0A\u4E0B\u6587\u5360\u7528\u660E\u7EC6"),
-        h2("div", { className: "dcp-context-row" }, h2("span", null, "\u603B\u4E0A\u4E0B\u6587"), h2("span", null, known ? used.toLocaleString() + " Token" : "\u672A\u77E5"), h2("span", null, percentage(used))),
+        sdkPrompt !== void 0 ? h2(
+          import_react3.default.Fragment,
+          null,
+          h2("div", { className: "dcp-context-row" }, h2("span", null, "SDK \u5B9E\u6D4B Prompt"), h2("span", null, sdkPrompt.toLocaleString() + " Token"), h2("span", null, percentage(sdkPrompt))),
+          h2(
+            "div",
+            { className: "dcp-context-track", role: "progressbar", "aria-label": "SDK \u5B9E\u6D4B Prompt \u8FDB\u5EA6", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": sdkPct !== void 0 ? Math.round(sdkPct) : void 0 },
+            h2("span", { className: "cu-track-fill cu-tone-" + sdkTone, style: { width: (sdkPct ?? 0) + "%" } })
+          )
+        ) : null,
+        h2("div", { className: "dcp-context-row" }, h2("span", null, sdkPrompt !== void 0 ? "DSH \u672C\u5730\u4F30\u7B97" : "\u603B\u4E0A\u4E0B\u6587"), h2("span", null, Number.isFinite(estimated) ? estimated.toLocaleString() + " Token" : "\u672A\u77E5"), h2("span", null, percentage(estimated))),
+        h2(
+          "div",
+          { className: "dcp-context-track", role: "progressbar", "aria-label": "\u4E0A\u4E0B\u6587\u5360\u7528\u8FDB\u5EA6", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": estPct !== void 0 ? Math.round(estPct) : void 0 },
+          ...barSegments
+        ),
         ...parts.map((part) => h2(
           "div",
           { key: part.name, className: "dcp-context-row" },
@@ -20385,7 +20416,11 @@ function ContextPill({ route, breakdown }) {
           h2("span", null, Number.isFinite(part.tokens) ? part.tokens.toLocaleString() + " Token" : "\u672A\u77E5"),
           h2("span", null, percentage(part.tokens))
         )),
-        h2("div", { className: "dcp-context-note" }, "\u5BB9\u91CF\uFF1A" + (Number.isFinite(capacity) ? capacity.toLocaleString() + " Token" : "\u672A\u77E5") + " \xB7 \u672C\u5730\u4F30\u7B97\uFF0C\u4E0D\u542B SDK \u5185\u90E8\u63D0\u793A\u548C\u9690\u85CF\u5386\u53F2\u3002")
+        h2(
+          "div",
+          { className: "dcp-context-note" },
+          "\u5BB9\u91CF\uFF1A" + (Number.isFinite(capacity) ? capacity.toLocaleString() + " Token" : "\u672A\u77E5") + (sdkPrompt !== void 0 ? " \xB7 SDK \u5B9E\u6D4B Prompt \u4E3A\u5F53\u524D\u539F\u751F\u4F1A\u8BDD\u7269\u7406\u5360\u7528\uFF0CDSH \u672C\u5730\u4F30\u7B97\u53CD\u6620\u5B8C\u6574\u903B\u8F91\u5386\u53F2\uFF08\u8DE8\u8D26\u53F7\u6216\u8BED\u4E49\u91CD\u5EFA\u65F6\u7684\u9884\u7B97\uFF09\u3002" : " \xB7 \u672C\u5730\u4F30\u7B97\uFF0C\u4E0D\u542B SDK \u5185\u90E8\u63D0\u793A\u548C\u9690\u85CF\u5386\u53F2\u3002")
+        )
       )
     )
   );
@@ -20394,10 +20429,10 @@ function mountContext() {
 }
 
 // src/pool.js
+var cursorQuotaPattern = /^(?:default|auto(?:$|[-_])|composer(?:$|[-_])|grok(?:$|[-_]))/i;
 function quotaCategory(model) {
-  const id = model.split("@")[0].toLowerCase();
-  const cursorModels = ["default", "auto", "auto-smart", "composer-2", "composer-2.5", "grok-4.5", "grok-4.6", "grok-4.7"];
-  return cursorModels.includes(id) ? "auto" : "api";
+  const id = String(model ?? "").split("@")[0].trim().toLowerCase();
+  return cursorQuotaPattern.test(id) ? "auto" : "api";
 }
 
 // src/usage/dock-model.js
@@ -20465,13 +20500,16 @@ var date5 = (value) => value ? new Date(value).toLocaleString("zh-CN", { month: 
 var quotaNames = { auto: "Cursor \u6A21\u578B", api: "\u5176\u5B83\u6A21\u578B", onDemand: "\u4E2A\u4EBA\u6309\u9700" };
 var tone = (key, value) => typeof value === "number" && value >= 95 ? "danger" : typeof value === "number" && value >= 80 ? "warn" : key;
 var heading = (name, label) => h3("h3", null, h3(Icon, { name }), label);
-function Ring({ item, size = 14 }) {
+function Ring({ item, size = 16 }) {
   const used = item?.percent, value = typeof used === "number" ? Math.max(0, Math.min(100, used)) : 0;
+  const strokeWidth = size > 24 ? 2 : 2.8;
+  const circumference = 43.9823;
+  const length = value / 100 * circumference;
   return h3(
     "svg",
-    { width: size, height: size, viewBox: "0 0 16 16", className: "cu-ring cu-tone-" + tone(item?.key, used), "aria-hidden": true },
-    h3("circle", { cx: 8, cy: 8, r: 5.5, fill: "none", stroke: "var(--dsw-alias-bg-skeleton)", strokeWidth: 1.5 }),
-    value > 0 ? h3("circle", { cx: 8, cy: 8, r: 5.5, fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", pathLength: 100, strokeDasharray: `${value} 100`, transform: "rotate(-90 8 8)" }) : null
+    { width: size, height: size, viewBox: "0 0 20 20", className: "cu-ring", "aria-hidden": true },
+    h3("circle", { cx: 10, cy: 10, r: 7, fill: "none", stroke: "currentColor", opacity: 0.16, strokeWidth }),
+    value > 0 ? h3("circle", { cx: 10, cy: 10, r: 7, fill: "none", stroke: "currentColor", className: "cu-tone-" + tone(item?.key, used), strokeWidth, strokeDasharray: `${length} ${circumference - length}`, transform: "rotate(-90 10 10)" }) : null
   );
 }
 var inject = ["slots", "remote", "sessions"];
@@ -20558,7 +20596,15 @@ async function apply(ctx) {
     const compactionSummary = summarizeCompaction(compaction, date5);
     const compressionFailed = compaction?.status === "failed";
     const compressionCancelled = compaction?.error === "\u5DF2\u53D6\u6D88\u538B\u7F29";
-    const showCompaction = Boolean(cursor || compaction?.status === "running" || compressionFailed || compaction?.summarized || compaction?.pruned);
+    const recoveryLabels = {
+      native_reuse: "\u539F\u751F\u4F1A\u8BDD\u590D\u7528",
+      native_checkpoint_resume: "\u539F\u751F\u68C0\u67E5\u70B9\u6062\u590D",
+      native_tool_continuation: "\u539F\u751F\u5DE5\u5177\u7EED\u63A5",
+      semantic_rebuild: "\u57FA\u4E8E\u5386\u53F2\u8BED\u4E49\u91CD\u5EFA",
+      fresh: "\u65B0\u5EFA\u4F1A\u8BDD"
+    };
+    const recoveryText = recoveryLabels[modelRoute?.recoveryMode] ?? null;
+    const showCompaction = Boolean(cursor || compaction?.status === "running" || compressionFailed || compaction?.summarized || compaction?.pruned || (compaction?.sdkSummaries ?? 0) > 0);
     const quotaView = selectDockQuotas(info?.meters, model);
     const routeLabel = (data?.routes?.[modelRoute?.model?.split("@")[0]] ?? data?.defaultRoute) === "direct" ? "\u4F18\u5148\u76F4\u8FDE" : "\u4F18\u5148\u4EE3\u7406";
     const retryAction = canRetry ? h3(
@@ -20573,8 +20619,9 @@ async function apply(ctx) {
       retryError ? h3("span", { className: "cu-retry-error", role: "alert" }, retryError) : null
     ) : null;
     const quotaTrigger = [
-      h3(Ring, { key: "ring", item: quotaView.active }),
-      h3("span", { key: "value", className: "cu-pill-text" }, quotaNames[quotaView.activeKey] + " " + percent(quotaView.active?.percent))
+      h3(Ring, { key: "ring", item: quotaView.active, size: 16 }),
+      h3("span", { key: "percent", className: "dcp-context-label" }, percent(quotaView.active?.percent)),
+      h3("span", { key: "name", className: "cu-context-cap cu-pill-text" }, quotaNames[quotaView.activeKey])
     ];
     return h3(
       "span",
@@ -20626,11 +20673,17 @@ async function apply(ctx) {
         h3("div", { className: "ci-popup-row" }, h3("span", null, "\u5F53\u524D\u6A21\u578B\u7C7B\u522B"), h3("span", null, quotaNames[quotaView.primaryKey] + (quotaView.primaryExhausted ? "\uFF08\u5DF2\u6EE1\uFF0C\u5207\u6362\u4E2A\u4EBA\u6309\u9700\uFF09" : ""))),
         ...[["auto", "Cursor \u6A21\u578B"], ["api", "\u5176\u5B83\u6A21\u578B"], ["onDemand", "\u4E2A\u4EBA\u6309\u9700"]].map(([key, label]) => {
           const item = info?.meters.find((m) => m.key === key), used = item?.percent;
+          const pct = typeof used === "number" ? Math.max(0, Math.min(100, used)) : 0;
           const value = (n) => item?.unit === "usd" ? money(n) : percent(n);
           return h3(
             "div",
             { key, className: "cu-quota-group" },
-            h3("div", { className: "ci-popup-row" }, h3("span", null, h3(Ring, { item, size: 13 }), " ", label), h3("span", null, percent(used))),
+            h3("div", { className: "ci-popup-row" }, h3("span", { className: "cu-quota-title" }, h3(Ring, { item, size: 14 }), label), h3("span", { className: "dcp-context-label" }, percent(used))),
+            h3(
+              "div",
+              { className: "cu-track", role: "progressbar", "aria-label": `${label} \u8FDB\u5EA6`, "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": typeof used === "number" ? Math.round(pct) : void 0 },
+              h3("div", { className: "cu-track-fill cu-tone-" + tone(key, used), style: { width: pct + "%" } })
+            ),
             h3("div", { className: "ci-popup-row" }, h3("span", null, "\u5DF2\u7528 / \u5269\u4F59"), h3("span", null, value(item?.used) + " / " + value(item?.remaining))),
             item?.unit === "usd" ? h3("div", { className: "ci-popup-row" }, h3("span", null, "\u989D\u5EA6\u4E0A\u9650"), h3("span", null, money(item.limit))) : null
           );
@@ -20650,10 +20703,11 @@ async function apply(ctx) {
         ] },
         h3("strong", { className: "ci-popup-heading" }, h3(Icon, { name: checkpointSummary.icon }), "\u68C0\u67E5\u70B9\u8BE6\u60C5"),
         h3("div", { className: "ci-popup-row" }, h3("span", null, "\u5F53\u524D\u72B6\u6001"), h3("span", null, checkpointSummary.detail)),
-        h3("div", { className: "ci-popup-row" }, h3("span", null, "\u5F53\u524D\u6A21\u578B"), h3("span", null, model || "\u2014")),
+        recoveryText ? h3("div", { className: "ci-popup-row" }, h3("span", null, "\u6062\u590D\u65B9\u5F0F"), h3("span", null, recoveryText)) : null,
+        h3("div", { className: "ci-popup-row" }, h3("span", null, "\u5F53\u524D\u6A21\u578B"), h3("span", null, (model || "\u2014") + (modelRoute?.maxMode ? " \xB7 Max" : ""))),
         h3("div", { className: "ci-popup-row" }, h3("span", null, "\u5F53\u524D\u8D26\u53F7"), h3("span", null, identity)),
         data ? h3("div", { className: "ci-popup-row" }, h3("span", null, "\u4F18\u5148\u7EBF\u8DEF"), h3("span", null, routeLabel)) : null,
-        h3("div", { className: "ci-popup-note" }, "\u68C0\u67E5\u70B9\u7528\u4E8E\u590D\u7528\u6216\u6062\u590D Cursor SDK \u4F1A\u8BDD\uFF0C\u4EC5\u5728\u65B0\u8BF7\u6C42\u5F00\u59CB\u6216\u91CD\u8FDE\u65F6\u66F4\u65B0\u3002")
+        h3("div", { className: "ci-popup-note" }, "\u68C0\u67E5\u70B9\u7528\u4E8E\u590D\u7528\u6216\u6062\u590D Cursor SDK \u4F1A\u8BDD\uFF0C\u533A\u5206\u539F\u751F\u590D\u7528/\u68C0\u67E5\u70B9\u6062\u590D\u4E0E\u57FA\u4E8E\u5386\u53F2\u7684\u8BED\u4E49\u91CD\u5EFA\u3002")
       ),
       showCompaction && h3(
         Popup,
@@ -20665,6 +20719,7 @@ async function apply(ctx) {
         h3("div", { className: "ci-popup-row" }, h3("span", null, "\u6458\u8981\u72B6\u6001"), h3("span", null, compactionSummary.detail)),
         h3("div", { className: "ci-popup-row" }, h3("span", null, "\u6700\u8FD1\u6458\u8981"), h3("span", null, compaction?.summarized ? date5(compaction.summarized) : "\u2014")),
         h3("div", { className: "ci-popup-row" }, h3("span", null, "\u5DE5\u5177\u88C1\u526A"), h3("span", null, compaction?.pruned ? date5(compaction.pruned) + (Number.isFinite(compaction.prunedTokens) ? " \xB7 \u8282\u7701 " + number4(compaction.prunedTokens) + " Token" : "") : "\u5C1A\u65E0\u88C1\u526A\u8BB0\u5F55")),
+        (compaction?.sdkSummaries ?? 0) > 0 ? h3("div", { className: "ci-popup-row" }, h3("span", null, "SDK \u539F\u751F\u6458\u8981"), h3("span", null, number4(compaction.sdkSummaries) + " \u6B21" + ((compaction.sdkSummaryFallbacks ?? 0) > 0 ? "\uFF08\u542B " + number4(compaction.sdkSummaryFallbacks) + " \u6B21\u56DE\u9000\u88C1\u526A\uFF09" : ""))) : null,
         compressionFailed && !compressionCancelled ? h3("div", { className: "ci-popup-row" }, h3("span", null, "\u5931\u8D25\u539F\u56E0"), h3("span", null, compaction.error || "\u8BF7\u7A0D\u540E\u91CD\u8BD5")) : null,
         compaction?.started ? h3("div", { className: "ci-popup-row" }, h3("span", null, "\u6700\u8FD1\u89E6\u53D1"), h3("span", null, date5(compaction.started))) : null,
         h3("div", { className: "ci-popup-note" }, "\u8FBE\u5230\u9608\u503C\u540E\u81EA\u52A8\u88C1\u526A\u5DE5\u5177\u8F93\u51FA\u6216\u751F\u6210\u4E0A\u4E0B\u6587\u6458\u8981\uFF0C\u4EE5\u5EF6\u7EED\u957F\u5BF9\u8BDD\u3002")
@@ -20954,7 +21009,8 @@ function modelCapabilities(row) {
   const toggle = control?.id === "thinking" && control.values.every((value) => ["true", "false"].includes(value.id));
   const reasoning = toggle ? "\u63A8\u7406\u53EF\u5F00\u5173" : control ? "\u63A8\u7406 " + control.values.map((value) => value.name).join(" / ") : "\u76EE\u5F55\u672A\u63D0\u4F9B\u53EF\u9009\u63A8\u7406\u6863\u4F4D";
   const context = row.maxContext ? "\u76EE\u5F55\u4E0A\u9650 " + row.maxContext.toLocaleString() + " Token" : "Cursor \u672A\u516C\u5E03\u4E0A\u4E0B\u6587\u5BB9\u91CF";
-  return h4("small", null, context + " \xB7 " + reasoning);
+  const extras = [row.fastSupported ? "Fast" : null, row.maxModeSupported ? "Max Mode" : null].filter(Boolean).join(" \xB7 ");
+  return h4("small", null, context + " \xB7 " + reasoning + (extras ? " \xB7 " + extras : ""));
 }
 function CompactionControl({ api }) {
   const [snapshot, setSnapshot] = import_react5.default.useState(null), [draft, setDraft] = import_react5.default.useState(null), [notice, setNotice] = import_react5.default.useState(""), [busy, setBusy] = import_react5.default.useState(false);
@@ -21399,7 +21455,8 @@ function mountSettings(ctx) {
                     }),
                     type === "text" ? "\u6587\u5B57" : "\u56FE\u7247"
                   )),
-                  h4("label", null, h4("input", { type: "checkbox", disabled, checked: row.fast === true, onChange: (event) => editModel(row.id, { fast: event.target.checked }) }), "Fast")
+                  h4("label", null, h4("input", { type: "checkbox", disabled, checked: row.fast === true, onChange: (event) => editModel(row.id, { fast: event.target.checked }) }), "Fast"),
+                  h4("label", null, h4("input", { type: "checkbox", disabled, checked: row.maxMode === true, onChange: (event) => editModel(row.id, { maxMode: event.target.checked || void 0 }) }), "Max Mode")
                 ),
                 !row.inputModalities ? h4("small", null, "\u56FE\u7247\u80FD\u529B\u672A\u58F0\u660E\uFF0C\u5F53\u524D\u6309\u6587\u5B57\u5904\u7406\u3002") : null,
                 h4("div", { className: "ci-inline" }, h4("button", {

@@ -223,7 +223,7 @@ test('built client Dock renders single-category quota with 100% on-demand fallba
   renderDock();
   await new Promise(r => setImmediate(r));
 
-  // Idle non-Cursor model: single category 其它模型 83% (even though onDemand is 12.5%) + clickable Checkpoint & Compaction pills
+  // Idle non-Cursor model: single category 83% 其它模型 (ring -> percent -> label, unified with context pill) + clickable Checkpoint & Compaction pills
   const idleTree = renderDock();
   assert.match(idleTree.props.className, /\bcu-bar\b/);
   const idleBarText = collectBarText(idleTree).join(' ');
@@ -231,11 +231,41 @@ test('built client Dock renders single-category quota with 100% on-demand fallba
   assert.match(idleBarText, /233K\/1M/);
   assert.match(idleBarText, /WYA/);
   assert.equal(idleBarText.indexOf('WYA') < idleBarText.indexOf('23%'), true);
-  assert.match(idleBarText, /其它模型 83%/);
+  assert.match(idleBarText, /83% 其它模型/);
   assert.doesNotMatch(idleBarText, /Cursor 模型/);
   assert.doesNotMatch(idleBarText, /个人按需/);
   assert.match(idleBarText, /检查点/);
   assert.match(idleBarText, /压缩/);
+  // Verify ContextPill and QuotaPill share unified 16x16 viewBox="0 0 20 20" ring geometry & [ring, percent, secondary] trigger structure
+  const contextSummary = findNodes(idleTree, n => n.type === 'summary' && typeof n.props?.['aria-label'] === 'string' && n.props['aria-label'].startsWith('展开上下文明细'))[0];
+  const quotaSummary = findNodes(idleTree, n => n.type === 'summary' && n.props?.['aria-label'] === '查看 Cursor 全部额度明细')[0];
+  assert.ok(contextSummary && quotaSummary);
+  const [ctxRing, ctxPct, ctxCap] = contextSummary.children;
+  const [qRing, qPct, qName] = quotaSummary.children;
+  assert.equal(qRing.props.width, ctxRing.props.width);
+  assert.equal(qRing.props.height, ctxRing.props.height);
+  assert.equal(qRing.props.viewBox, ctxRing.props.viewBox);
+  assert.equal(qRing.children[0].props.r, ctxRing.children[0].props.r);
+  assert.equal(qRing.children[0].props.strokeWidth, ctxRing.children[0].props.strokeWidth);
+  assert.equal(qRing.children[0].props.opacity, ctxRing.children[0].props.opacity);
+  assert.equal(qPct.props.className, ctxPct.props.className);
+  assert.equal(qPct.children.join(''), '83%');
+  assert.match(qName.props.className, /\bcu-context-cap\b/);
+  assert.equal(qName.children.join(''), '其它模型');
+  // Verify detail popups for both Context and Quotas include progress bars
+  const progressBars = findNodes(idleTree, n => n.props?.role === 'progressbar');
+  const ctxBar = progressBars.find(n => n.props['aria-label'] === '上下文占用进度');
+  const autoBar = progressBars.find(n => n.props['aria-label'] === 'Cursor 模型 进度');
+  const apiBar = progressBars.find(n => n.props['aria-label'] === '其它模型 进度');
+  const onDemandBar = progressBars.find(n => n.props['aria-label'] === '个人按需 进度');
+  assert.ok(ctxBar && autoBar && apiBar && onDemandBar, 'Both context and all 3 quota detail sections must render progress bars');
+  assert.equal(ctxBar.children.length, 3, 'Context detail progress bar must render 3 colored breakdown segments');
+  assert.equal(autoBar.children[0].props.style.width, '6.3%');
+  assert.match(autoBar.children[0].props.className, /\bcu-tone-auto\b/);
+  assert.equal(apiBar.children[0].props.style.width, '83%');
+  assert.match(apiBar.children[0].props.className, /\bcu-tone-warn\b/);
+  assert.equal(onDemandBar.children[0].props.style.width, '12.5%');
+  assert.match(onDemandBar.children[0].props.className, /\bcu-tone-onDemand\b/);
   const fullIdleText = collectText(idleTree).join(' ');
   assert.match(fullIdleText, /检查点详情/);
   assert.match(fullIdleText, /等待本轮请求/);
@@ -243,13 +273,13 @@ test('built client Dock renders single-category quota with 100% on-demand fallba
   assert.match(fullIdleText, /尚无成功的摘要压缩记录/);
   assert.match(fullIdleText, /优先代理/);
 
-  // Cursor model (composer-2): shows Cursor 模型 6.3% on bar
+  // Cursor model (composer-2): shows 6.3% Cursor 模型 on bar
   const cursorModelTree = renderDock({
     input: { model: 'composer-2' },
     projections: { cursorContextRoute: { provider: 'cursor', model: 'composer-2', contextWindow: 1000000 } },
   });
   const cursorBarText = collectBarText(cursorModelTree).join(' ');
-  assert.match(cursorBarText, /Cursor 模型 6\.3%/);
+  assert.match(cursorBarText, /6\.3% Cursor 模型/);
   assert.doesNotMatch(cursorBarText, /其它模型/);
   assert.doesNotMatch(cursorBarText, /个人按需/);
 
@@ -263,8 +293,8 @@ test('built client Dock renders single-category quota with 100% on-demand fallba
   await new Promise(r => setImmediate(r));
   const exhaustedTree = renderDock();
   const exhaustedBarText = collectBarText(exhaustedTree).join(' ');
-  assert.match(exhaustedBarText, /个人按需 12\.5%/);
-  assert.doesNotMatch(exhaustedBarText, /其它模型 100%/);
+  assert.match(exhaustedBarText, /12\.5% 个人按需/);
+  assert.doesNotMatch(exhaustedBarText, /其它模型/);
   assert.match(collectText(exhaustedTree).join(' '), /其它模型（已满，切换个人按需）/);
 
   const retryBtns = findNodes(idleTree, n => n.type === 'button' && n.props?.className === 'cu-retry-btn');

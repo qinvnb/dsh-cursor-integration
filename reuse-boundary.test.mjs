@@ -19,13 +19,23 @@ function fixture(root){
  const run=async(t,messages,extra={})=>{for await(const e of t.stream({...request,messages,prompt:()=>buildCursorPrompt({messages}),...extra}))void e;};
  return {seen,transport,run};
 }
-test('historical image permits text-only follow-up reuse; a new image still rebuilds',async()=>{
+test('historical image and resolved follow-up images reuse the live SDK agent natively; unresolved image still rebuilds',async()=>{
  const f=fixture(),t=f.transport();
  try{
+  const imgData={data:'AQID',mimeType:'image/png',dimension:{width:1,height:1}};
+  const resolvedImage={role:'user',content:[{type:'text',text:'look at screenshot'},{type:'image',attachment:{attachmentId:'fixture-2'},sdkImage:1,sdkData:imgData}]};
   await f.run(t,[image]);const history=[image,msg('assistant','answer'),msg('user','new text')];
   await f.run(t,history);assert.equal(f.seen.creates,1);assert.ok(!f.seen.prompts[1].includes('attachmentId'));
-  await f.run(t,[...history,msg('assistant','answer'),image]);assert.equal(f.seen.creates,2);
-  assert.ok(f.seen.paths.some(s=>s.includes('新增消息含图片')));
+  const withResolved=[...history,msg('assistant','answer'),resolvedImage];
+  await f.run(t,withResolved,{images:[imgData]});
+  assert.equal(f.seen.creates,1);
+  assert.equal(typeof f.seen.prompts[2],'object');
+  assert.equal(f.seen.prompts[2].images.length,1);
+  assert.equal(f.seen.prompts[2].images[0].data,'AQID');
+  assert.match(f.seen.prompts[2].text,/look at screenshot/);
+  // Unresolved image (missing bytes) still falls back safely to semantic rebuild.
+  await f.run(t,[...withResolved,msg('assistant','answer'),image]);assert.equal(f.seen.creates,2);
+  assert.ok(f.seen.paths.some(s=>s.includes('新增消息含未解析图片')));
  }finally{await t.close();}
 });
 for(const restart of [false,true])test('summary replacement rejects old '+(restart?'disk checkpoint':'idle agent')+' and sends only retained history',async()=>{

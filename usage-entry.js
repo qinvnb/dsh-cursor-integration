@@ -17,11 +17,14 @@ const date = value => value ? new Date(value).toLocaleString('zh-CN', {month: 'n
 const quotaNames = {auto:'Cursor 模型',api:'其它模型',onDemand:'个人按需'};
 const tone = (key, value) => typeof value === 'number' && value >= 95 ? 'danger' : typeof value === 'number' && value >= 80 ? 'warn' : key;
 const heading=(name,label)=>h('h3',null,h(Icon,{name}),label);
-function Ring({item, size=14}) {
+function Ring({item, size=16}) {
   const used=item?.percent, value=typeof used==='number'?Math.max(0,Math.min(100,used)):0;
-  return h('svg',{width:size,height:size,viewBox:'0 0 16 16',className:'cu-ring cu-tone-'+tone(item?.key,used),'aria-hidden':true},
-    h('circle',{cx:8,cy:8,r:5.5,fill:'none',stroke:'var(--dsw-alias-bg-skeleton)',strokeWidth:1.5}),
-    value>0?h('circle',{cx:8,cy:8,r:5.5,fill:'none',stroke:'currentColor',strokeWidth:1.5,strokeLinecap:'round',pathLength:100,strokeDasharray:`${value} 100`,transform:'rotate(-90 8 8)'}):null);
+  const strokeWidth=size>24?2:2.8;
+  const circumference=43.9823;
+  const length=value/100*circumference;
+  return h('svg',{width:size,height:size,viewBox:'0 0 20 20',className:'cu-ring','aria-hidden':true},
+    h('circle',{cx:10,cy:10,r:7,fill:'none',stroke:'currentColor',opacity:.16,strokeWidth}),
+    value>0?h('circle',{cx:10,cy:10,r:7,fill:'none',stroke:'currentColor',className:'cu-tone-'+tone(item?.key,used),strokeWidth,strokeDasharray:`${length} ${circumference-length}`,transform:'rotate(-90 10 10)'}):null);
 }
 
 export const inject = ['slots', 'remote', 'sessions'];
@@ -84,7 +87,15 @@ export async function apply(ctx) {
     const compactionSummary=summarizeCompaction(compaction,date);
     const compressionFailed=compaction?.status==='failed';
     const compressionCancelled=compaction?.error==='已取消压缩';
-    const showCompaction=Boolean(cursor||compaction?.status==='running'||compressionFailed||compaction?.summarized||compaction?.pruned);
+    const recoveryLabels = {
+      native_reuse: '原生会话复用',
+      native_checkpoint_resume: '原生检查点恢复',
+      native_tool_continuation: '原生工具续接',
+      semantic_rebuild: '基于历史语义重建',
+      fresh: '新建会话',
+    };
+    const recoveryText = recoveryLabels[modelRoute?.recoveryMode] ?? null;
+    const showCompaction=Boolean(cursor||compaction?.status==='running'||compressionFailed||compaction?.summarized||compaction?.pruned||(compaction?.sdkSummaries??0)>0);
     const quotaView=selectDockQuotas(info?.meters,model);
     const routeLabel=(data?.routes?.[modelRoute?.model?.split('@')[0]]??data?.defaultRoute)==='direct'?'优先直连':'优先代理';
     const retryAction=canRetry?h('span',{className:'cu-retry-wrap'},
@@ -92,8 +103,9 @@ export async function apply(ctx) {
         h(Icon,{name:'refresh'}),retrying?'正在重试…':'重试'),
       retryError?h('span',{className:'cu-retry-error',role:'alert'},retryError):null):null;
     const quotaTrigger=[
-      h(Ring,{key:'ring',item:quotaView.active}),
-      h('span',{key:'value',className:'cu-pill-text'},quotaNames[quotaView.activeKey]+' '+percent(quotaView.active?.percent)),
+      h(Ring,{key:'ring',item:quotaView.active,size:16}),
+      h('span',{key:'percent',className:'dcp-context-label'},percent(quotaView.active?.percent)),
+      h('span',{key:'name',className:'cu-context-cap cu-pill-text'},quotaNames[quotaView.activeKey]),
     ];
     return h('span', {className: 'cu-dock cu-bar', 'aria-label':'Cursor 状态栏'}, h('style', null, styles),
       h(Popup,{label:'查看和切换 Cursor 账号',trigger:[h(Icon,{key:'icon',name:'account'}),h('span',{key:'name',className:'cu-key-label'},switching?'切换中…':identity)]},close=>h(React.Fragment,null,
@@ -119,9 +131,12 @@ export async function apply(ctx) {
         h('div',{className:'ci-popup-row'},h('span',null,'当前模型类别'),h('span',null,quotaNames[quotaView.primaryKey]+(quotaView.primaryExhausted?'（已满，切换个人按需）':''))),
         ...[['auto','Cursor 模型'],['api','其它模型'],['onDemand','个人按需']].map(([key,label])=>{
           const item=info?.meters.find(m=>m.key===key), used=item?.percent;
+          const pct=typeof used==='number'?Math.max(0,Math.min(100,used)):0;
           const value=n=>item?.unit==='usd'?money(n):percent(n);
           return h('div',{key,className:'cu-quota-group'},
-            h('div',{className:'ci-popup-row'},h('span',null,h(Ring,{item,size:13}),' ',label),h('span',null,percent(used))),
+            h('div',{className:'ci-popup-row'},h('span',{className:'cu-quota-title'},h(Ring,{item,size:14}),label),h('span',{className:'dcp-context-label'},percent(used))),
+            h('div',{className:'cu-track',role:'progressbar','aria-label':`${label} 进度`,'aria-valuemin':0,'aria-valuemax':100,'aria-valuenow':typeof used==='number'?Math.round(pct):undefined},
+              h('div',{className:'cu-track-fill cu-tone-'+tone(key,used),style:{width:pct+'%'}})),
             h('div',{className:'ci-popup-row'},h('span',null,'已用 / 剩余'),h('span',null,value(item?.used)+' / '+value(item?.remaining))),
             item?.unit==='usd'?h('div',{className:'ci-popup-row'},h('span',null,'额度上限'),h('span',null,money(item.limit))):null);
         }),
@@ -135,10 +150,11 @@ export async function apply(ctx) {
       ]},
         h('strong',{className:'ci-popup-heading'},h(Icon,{name:checkpointSummary.icon}),'检查点详情'),
         h('div',{className:'ci-popup-row'},h('span',null,'当前状态'),h('span',null,checkpointSummary.detail)),
-        h('div',{className:'ci-popup-row'},h('span',null,'当前模型'),h('span',null,model||'—')),
+        recoveryText ? h('div',{className:'ci-popup-row'},h('span',null,'恢复方式'),h('span',null,recoveryText)) : null,
+        h('div',{className:'ci-popup-row'},h('span',null,'当前模型'),h('span',null,(model||'—')+(modelRoute?.maxMode?' · Max':''))),
         h('div',{className:'ci-popup-row'},h('span',null,'当前账号'),h('span',null,identity)),
         data ? h('div',{className:'ci-popup-row'},h('span',null,'优先线路'),h('span',null,routeLabel)) : null,
-        h('div',{className:'ci-popup-note'},'检查点用于复用或恢复 Cursor SDK 会话，仅在新请求开始或重连时更新。')),
+        h('div',{className:'ci-popup-note'},'检查点用于复用或恢复 Cursor SDK 会话，区分原生复用/检查点恢复与基于历史的语义重建。')),
       showCompaction && h(Popup,{label:'查看上下文压缩详情：'+compactionSummary.detail,trigger:[
         h(Icon,{key:'icon',name:compactionSummary.icon,className:'cu-pill-icon-'+compactionSummary.tone}),
         h('span',{key:'text',className:'cu-pill-text cu-pill-'+compactionSummary.tone},compactionSummary.short),
@@ -147,6 +163,7 @@ export async function apply(ctx) {
         h('div',{className:'ci-popup-row'},h('span',null,'摘要状态'),h('span',null,compactionSummary.detail)),
         h('div',{className:'ci-popup-row'},h('span',null,'最近摘要'),h('span',null,compaction?.summarized?date(compaction.summarized):'—')),
         h('div',{className:'ci-popup-row'},h('span',null,'工具裁剪'),h('span',null,compaction?.pruned?date(compaction.pruned)+(Number.isFinite(compaction.prunedTokens)?' · 节省 '+number(compaction.prunedTokens)+' Token':''):'尚无裁剪记录')),
+        (compaction?.sdkSummaries??0)>0 ? h('div',{className:'ci-popup-row'},h('span',null,'SDK 原生摘要'),h('span',null,number(compaction.sdkSummaries)+' 次'+((compaction.sdkSummaryFallbacks??0)>0?'（含 '+number(compaction.sdkSummaryFallbacks)+' 次回退裁剪）':''))) : null,
         compressionFailed && !compressionCancelled ? h('div',{className:'ci-popup-row'},h('span',null,'失败原因'),h('span',null,compaction.error||'请稍后重试')) : null,
         compaction?.started ? h('div',{className:'ci-popup-row'},h('span',null,'最近触发'),h('span',null,date(compaction.started))) : null,
         h('div',{className:'ci-popup-note'},'达到阈值后自动裁剪工具输出或生成上下文摘要，以延续长对话。')),

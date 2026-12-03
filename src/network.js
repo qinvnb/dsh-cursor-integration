@@ -9,6 +9,7 @@ const cursorDomains = ['cursor.com', 'cursor.sh', 'cursorapi.com'];
 const errorNames = new Set([
   'CursorSdkError', 'CursorAgentError', 'AuthenticationError', 'RateLimitError', 'ConfigurationError',
   'AgentBusyError', 'NetworkError', 'UnknownAgentError', 'AgentNotFoundError',
+  'FeatureUnavailableError', 'IntegrationNotConnectedError',
   'RetriableError', 'NonRetriableError', 'ActionRequiredError', 'CancelledError',
   'ConnectError', 'TypeError', 'AbortError', 'TimeoutError',
 ]);
@@ -29,7 +30,7 @@ const h2ErrorCodes = new Set([
 const recognizedCodes = new Set([
   ...timeoutCodes, ...resetCodes, ...unavailableCodes, ...connectCodes, ...inferenceErrorTypes,
   'connection_stalled', 'retry_budget_exceeded', 'ENOTFOUND', 'ECONNABORTED', 'ENETDOWN', 'EAI_FAIL', 'ENODATA', 'ESERVFAIL',
-  'ABORT_ERR', 'ENOSPC', 'TIMEOUT', 'agent_not_found',
+  'ABORT_ERR', 'ENOSPC', 'TIMEOUT', 'agent_not_found', 'feature_unavailable',
   'ERR_HTTP2_SESSION_ERROR', 'ERR_HTTP2_INVALID_STREAM', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END',
   'RATE_LIMITED', 'RATE_LIMITED_CHANGEABLE', 'RESOURCE_EXHAUSTED',
   'PRO_USER_USAGE_LIMIT', 'PRO_USER_RATE_LIMIT_EXCEEDED', 'FREE_USER_USAGE_LIMIT', 'FREE_USER_RATE_LIMIT_EXCEEDED',
@@ -64,6 +65,7 @@ const messagePhrases = [
   [/context.?(?:window|length)|prompt.?is.?too.?long|too many tokens/i, 'context_too_long'],
   [/refused to serve this request based on the content|content.?policy|safety.?policy|violates?.+policy/i, 'content_policy'],
   [/repeated resume attempts made no progress|Agent stopped retrying/i, 'resume_no_progress'],
+  [/max.?mode.?required|requires max mode/i, 'MAX_MODE_REQUIRED'],
 ];
 
 function messageFacts(text, facts) {
@@ -86,9 +88,43 @@ function messageFacts(text, facts) {
   }
 }
 
+export function extractSdkErrorMeta(error) {
+  const seen = new Set();
+  const meta = {};
+  for (let e = error; e && typeof e === 'object' && !seen.has(e); e = e.cause) {
+    seen.add(e);
+    if (meta.retryAfterMs === undefined && Number.isSafeInteger(e.retryAfterMs) && e.retryAfterMs > 0) {
+      meta.retryAfterMs = e.retryAfterMs;
+    }
+    if (meta.rateLimit === undefined && e.rateLimit && typeof e.rateLimit === 'object') {
+      const rl = {};
+      for (const field of ['limit', 'remaining', 'reset']) {
+        if (Number.isSafeInteger(e.rateLimit[field]) && e.rateLimit[field] >= 0) rl[field] = e.rateLimit[field];
+      }
+      if (Object.keys(rl).length) meta.rateLimit = rl;
+    }
+    if (meta.isRetryable === undefined && typeof e.isRetryable === 'boolean') {
+      meta.isRetryable = e.isRetryable;
+    }
+    if (meta.status === undefined && Number.isInteger(e.status) && e.status >= 400 && e.status <= 599) {
+      meta.status = e.status;
+    }
+  }
+  return Object.keys(meta).length ? meta : undefined;
+}
+
 export function isCursorHost(hostname) {
   const host = hostname?.toLowerCase().replace(/\.$/, '');
   return cursorDomains.some(domain => host === domain || host?.endsWith('.' + domain));
+}
+
+export function isAgentNotFound(error) {
+  const seen = new Set();
+  for (let current = error; current && typeof current === 'object' && !seen.has(current); current = current.cause) {
+    if (current.code === 'agent_not_found' || current.name === 'AgentNotFoundError') return true;
+    seen.add(current);
+  }
+  return false;
 }
 
 export function sdkCreateDiagnostic(error) {
@@ -119,6 +155,7 @@ export function sdkCreateDiagnostic(error) {
 
 /** Whitelisted machine facts only; never forward SDK messages, URLs or credentials. */
 export function describeCatalogFailure(error) {
+  const meta = extractSdkErrorMeta(error);
   const seen = new Set();
   for (let current = error; current && !seen.has(current); current = current.cause) {
     seen.add(current);
@@ -127,13 +164,23 @@ export function describeCatalogFailure(error) {
     if (network) return network;
     const status = current.status;
     const code = current.code;
-    if ([401,403].includes(status) || ['unauthenticated','permission_denied'].includes(code)) return new ProviderError('CURSOR_AUTH_FAILED', 'Cursor 认证失败或账号无权限，请检查 API Key。');
-    if (status === 429 || code === 'resource_exhausted') return new ProviderError('CURSOR_RATE_LIMITED', 'Cursor 查询被限流或额度受限，请稍后重试并核对账号用量。');
-    if (status === 408 || code === 'deadline_exceeded') return new ProviderError('CURSOR_NETWORK_TIMEOUT', 'Cursor 模型列表查询超时，请检查代理后重试。');
-    if (Number.isInteger(status) && status >= 500 && status <= 599 || ['unavailable','internal'].includes(code)) return new ProviderError('CURSOR_SERVICE_FAILED', 'Cursor 模型列表服务暂时异常，请稍后重试。');
-    if (['invalid_argument','not_found','failed_precondition'].includes(code)) return new ProviderError('CURSOR_CATALOG_REJECTED', 'Cursor 拒绝了模型列表请求，请核对账号权限或 SDK 兼容性。');
+    if ([401, 403].includes(status) || ['unauthenticated', 'permission_denied'].includes(code)) {
+      return new ProviderError('CURSOR_AUTH_FAILED', 'Cursor 认证失败或账号无权限，请检查 API Key。', undefined, undefined, meta);
+    }
+    if (status === 429 || code === 'resource_exhausted') {
+      return new ProviderError('CURSOR_RATE_LIMITED', 'Cursor 查询被限流或额度受限，请稍后重试并核对账号用量。', undefined, undefined, meta);
+    }
+    if (status === 408 || code === 'deadline_exceeded') {
+      return new ProviderError('CURSOR_NETWORK_TIMEOUT', 'Cursor 模型列表查询超时，请检查代理后重试。', undefined, undefined, meta);
+    }
+    if (Number.isInteger(status) && status >= 500 && status <= 599 || ['unavailable', 'internal'].includes(code)) {
+      return new ProviderError('CURSOR_SERVICE_FAILED', 'Cursor 模型列表服务暂时异常，请稍后重试。', undefined, undefined, meta);
+    }
+    if (['invalid_argument', 'not_found', 'failed_precondition'].includes(code)) {
+      return new ProviderError('CURSOR_CATALOG_REJECTED', 'Cursor 拒绝了模型列表请求，请核对账号权限或 SDK 兼容性。', undefined, undefined, meta);
+    }
   }
-  return new ProviderError('CURSOR_CATALOG_FAILED', 'Cursor 模型列表查询失败，无法识别上游错误类别；未记录凭据或原始响应。');
+  return new ProviderError('CURSOR_CATALOG_FAILED', 'Cursor 模型列表查询失败，无法识别上游错误类别；未记录凭据或原始响应。', undefined, undefined, meta);
 }
 
 function networkCode(error) {
@@ -175,42 +222,64 @@ const runServiceFacts = new Set([
 export function describeNetworkFailure(error, operation) {
   if (error instanceof ProviderError) return error;
   const code = networkCode(error);
-  if (timeoutCodes.has(code)) return new ProviderError('CURSOR_NETWORK_TIMEOUT', operation + ' timed out. Check the Cursor proxy connection and try again.');
-  if (resetCodes.has(code)) return new ProviderError('CURSOR_CONNECTION_RESET', operation + ' lost its connection. Check the Cursor proxy connection and try again.');
-  if (unavailableCodes.has(code)) return new ProviderError('CURSOR_CONNECTION_UNAVAILABLE', operation + ' could not establish a connection. Check the configured proxy and network.');
-  if (code === 'connection_stalled') return new ProviderError('CURSOR_CONNECTION_STALLED', operation + ' stalled while streaming. Completed tool actions must not be replayed automatically.');
+  const meta = extractSdkErrorMeta(error);
+  if (timeoutCodes.has(code)) return new ProviderError('CURSOR_NETWORK_TIMEOUT', operation + ' timed out. Check the Cursor proxy connection and try again.', undefined, undefined, meta);
+  if (resetCodes.has(code)) return new ProviderError('CURSOR_CONNECTION_RESET', operation + ' lost its connection. Check the Cursor proxy connection and try again.', undefined, undefined, meta);
+  if (unavailableCodes.has(code)) return new ProviderError('CURSOR_CONNECTION_UNAVAILABLE', operation + ' could not establish a connection. Check the configured proxy and network.', undefined, undefined, meta);
+  if (code === 'connection_stalled') return new ProviderError('CURSOR_CONNECTION_STALLED', operation + ' stalled while streaming. Completed tool actions must not be replayed automatically.', undefined, undefined, meta);
+}
+
+function safeErrorDetail(error) {
+  if (typeof error === 'string') return error;
+  const parts = [];
+  const seen = new Set();
+  for (let e = error; e && typeof e === 'object' && !seen.has(e); e = e.cause) {
+    seen.add(e);
+    if (typeof e.name === 'string') parts.push(e.name);
+    if (typeof e.code === 'string') parts.push(e.code);
+    if (typeof e.message === 'string') parts.push(e.message);
+  }
+  try {
+    const serialized = JSON.stringify(error ?? '');
+    if (serialized && serialized !== '{}') parts.push(serialized);
+  } catch {}
+  return parts.join(' ');
 }
 
 export function describeRunFailure(error, status) {
   if (status === 'cancelled') return new ProviderError('ABORTED', 'SDK run was cancelled');
-  const detail = typeof error === 'string' ? error : JSON.stringify(error ?? '');
+  const detail = safeErrorDetail(error);
   if (/system.?prompt/i.test(detail) && /invalid.?argument|permission|not.allowed|not.enabled|access.denied/i.test(detail)) {
     return new ProviderError('SYSTEM_PROMPT_REJECTED', 'Custom system prompt rejected');
   }
+  const meta = extractSdkErrorMeta(error);
   const facts = sdkCreateDiagnostic(error);
   const recognized = facts[0] === 'no recognized error code' ? [] : facts;
-  const direct = describeNetworkFailure(error, 'Cursor model stream');
-  if (direct) return new ProviderError(direct.code, direct.message, direct.facts ?? recognized);
   const has = set => recognized.some(fact => set.has(fact));
   const suffix = recognized.length ? ' (' + recognized.join(', ') + ')' : '';
   if (recognized.includes('connection_stalled')) {
-    return new ProviderError('CURSOR_CONNECTION_STALLED', 'Cursor model stream stalled while streaming. Completed tool actions must not be replayed automatically.', recognized);
+    return new ProviderError('CURSOR_CONNECTION_STALLED', 'Cursor model stream stalled while streaming. Completed tool actions must not be replayed automatically.', recognized, undefined, meta);
   }
-  if (has(rateLimitFacts)) return new ProviderError('CURSOR_RATE_LIMITED', 'Cursor model stream rate limited or quota exceeded' + suffix + '.', recognized);
-  if (has(contentPolicyFacts)) return new ProviderError('CURSOR_CONTENT_POLICY', 'Cursor 上游模型基于内容安全策略拒绝了本次请求' + suffix + '。可切换模型或调整内容后重试。', recognized);
-  if (has(authFacts)) return new ProviderError('CURSOR_AUTH_FAILED', 'Cursor authentication or permission check failed' + suffix + '.', recognized);
-  if (has(contextLimitFacts)) return new ProviderError('CURSOR_CONTEXT_TOO_LONG', 'Cursor request exceeded context or payload limits' + suffix + '.', recognized);
-  if (has(runTimeoutFacts)) return new ProviderError('CURSOR_NETWORK_TIMEOUT', 'Cursor model stream timed out' + suffix + '. Check the Cursor proxy connection and try again.', recognized);
+  if (recognized.includes('MAX_MODE_REQUIRED')) {
+    return new ProviderError('CURSOR_MAX_MODE_REQUIRED', 'Cursor model configuration requires Max Mode' + suffix + '.', recognized, undefined, meta);
+  }
+  if (has(rateLimitFacts)) return new ProviderError('CURSOR_RATE_LIMITED', 'Cursor model stream rate limited or quota exceeded' + suffix + '.', recognized, undefined, meta);
+  if (has(contentPolicyFacts)) return new ProviderError('CURSOR_CONTENT_POLICY', 'Cursor 上游模型基于内容安全策略拒绝了本次请求' + suffix + '。可切换模型或调整内容后重试。', recognized, undefined, meta);
+  if (has(authFacts)) return new ProviderError('CURSOR_AUTH_FAILED', 'Cursor authentication or permission check failed' + suffix + '.', recognized, undefined, meta);
+  if (has(contextLimitFacts)) return new ProviderError('CURSOR_CONTEXT_TOO_LONG', 'Cursor request exceeded context or payload limits' + suffix + '.', recognized, undefined, meta);
+  const direct = describeNetworkFailure(error, 'Cursor model stream');
+  if (direct) return new ProviderError(direct.code, direct.message, direct.facts ?? recognized, undefined, meta);
+  if (has(runTimeoutFacts)) return new ProviderError('CURSOR_NETWORK_TIMEOUT', 'Cursor model stream timed out' + suffix + '. Check the Cursor proxy connection and try again.', recognized, undefined, meta);
   if (has(runResetFacts) || recognized.some(fact => fact.startsWith('h2:'))) {
-    return new ProviderError('CURSOR_CONNECTION_RESET', 'Cursor model stream lost its connection' + suffix + '. Check the Cursor proxy connection and try again.', recognized);
+    return new ProviderError('CURSOR_CONNECTION_RESET', 'Cursor model stream lost its connection' + suffix + '. Check the Cursor proxy connection and try again.', recognized, undefined, meta);
   }
   if (has(runUnavailableFacts)) {
-    return new ProviderError('CURSOR_CONNECTION_UNAVAILABLE', 'Cursor model stream could not establish a connection' + suffix + '. Check the configured proxy and network.', recognized);
+    return new ProviderError('CURSOR_CONNECTION_UNAVAILABLE', 'Cursor model stream could not establish a connection' + suffix + '. Check the configured proxy and network.', recognized, undefined, meta);
   }
   if (has(runServiceFacts) || recognized.some(fact => /^HTTP 5\d\d$/.test(fact))) {
-    return new ProviderError('CURSOR_SERVICE_FAILED', 'Cursor model service returned a temporary error' + suffix + '.', recognized);
+    return new ProviderError('CURSOR_SERVICE_FAILED', 'Cursor model service returned a temporary error' + suffix + '.', recognized, undefined, meta);
   }
-  return new ProviderError('SDK_RUN_FAILED', recognized.length ? 'SDK run did not complete' + suffix : 'SDK run did not complete', recognized);
+  return new ProviderError('SDK_RUN_FAILED', recognized.length ? 'SDK run did not complete' + suffix : 'SDK run did not complete', recognized, undefined, meta);
 }
 
 /** Local diagnostics only: redacts URLs, paths, tokens and credentials from unrecognized SDK run messages. */
