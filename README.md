@@ -147,12 +147,12 @@ npm run pack:check # 预览打包文件清单
 npm pack           # 在本地生成可供 DSH 安装的 .tgz 文件
 ```
 
-- `npm test` 依次运行根目录单元测试（`npm run test:unit`）与对抗回归套件（`npm run test:adversarial`），全部基于模拟 SDK，无需消耗真实额度。
+- `npm test` 依次运行单元测试（`test/unit/`）与对抗回归套件（`test/adversarial/`），全部基于模拟 SDK，无需消耗真实额度。
 - `npm run build` 使用 `esbuild` 构建浏览器端产物 `src/client.js`。
 
 ## IntegrationBench 对照测评
 
-`bench/` 内置 13 个对照场景，支持比较 Cursor CLI（Arm A）、直连 Cursor SDK（Arm B）、DSH 基线插件（Arm C，默认取 Git HEAD 或 `--baseline-dir`）与当前版本（Arm D）：
+`bench/` 内置 13 个对照场景，支持比较 Cursor CLI（Arm A）、直连 Cursor SDK（Arm B）、DSH 基线插件（Arm C，默认取 `v0.1.38`，也可通过 `--baseline-ref` 或 `--baseline-dir` 指定）与当前版本（Arm D）：
 
 ```sh
 npm run bench:list                        # 列出全部场景

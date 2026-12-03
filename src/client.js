@@ -36,7 +36,7 @@ __export(index_exports, {
 });
 module.exports = __toCommonJS(index_exports);
 
-// usage-entry.js
+// client/usage-entry.js
 var import_react4 = __toESM(require("react"), 1);
 
 // client/icons.js
@@ -163,7 +163,7 @@ function Popup({ label, trigger, children, className }) {
   );
 }
 
-// usage-entry.js
+// client/usage-entry.js
 var import_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
 
 // node_modules/zod/v4/classic/external.js
@@ -20491,7 +20491,7 @@ function summarizeCompaction(compaction, formatDate = (v) => String(v)) {
   return { short: "\u538B\u7F29", detail: "\u5C1A\u65E0\u6210\u529F\u7684\u6458\u8981\u538B\u7F29\u8BB0\u5F55", tone: "normal", icon: "compress" };
 }
 
-// usage-entry.js
+// client/usage-entry.js
 var h3 = import_react4.default.createElement;
 var money = (n) => n === null || n === void 0 ? "\u672A\u63D0\u4F9B" : "$" + n.toFixed(2);
 var number4 = (n) => typeof n === "number" ? n.toLocaleString("zh-CN") : "\u2014";

@@ -60,8 +60,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "npm run test:unit && npm run test:adversarial",
-    "test:unit": "node --test *.test.mjs",
-    "test:adversarial": "node --test --test-concurrency=4 adversarial-tests/*.test.mjs",
+    "test:unit": "node --test test/unit/*.test.mjs",
+    "test:adversarial": "node --test --test-concurrency=4 test/adversarial/*.test.mjs",
     "bench:list": "node bench/run.mjs --list",
     "bench:mock": "node bench/run.mjs --mode mock --arms C,D",
     "bench:live": "node bench/run.mjs --mode live",

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -424,10 +425,10 @@ function createScenarioMockSdk(scenario, metrics) {
 }
 
 /**
- * Prepare a baseline snapshot directory (Arm C) from a git ref (default HEAD)
+ * Prepare a baseline snapshot directory (Arm C) from a git ref (default v0.1.38)
  * if no explicit --baseline-dir was provided.
  */
-export async function prepareBaselineSnapshot(repoDir, ref = 'HEAD') {
+export async function prepareBaselineSnapshot(repoDir, ref = 'v0.1.38') {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-bench-baseline-'));
   const archive = spawnSync('git', ['archive', '--format=tar', ref], {
     cwd: repoDir,
@@ -444,6 +445,11 @@ export async function prepareBaselineSnapshot(repoDir, ref = 'HEAD') {
   if (unpack.status !== 0) {
     await rm(dir, { recursive: true, force: true });
     throw new Error(`Failed to unpack baseline ref ${ref}: ${unpack.stderr?.toString('utf8')}`);
+  }
+  const nmSrc = join(repoDir, 'node_modules');
+  const nmDst = join(dir, 'node_modules');
+  if (existsSync(nmSrc) && !existsSync(nmDst)) {
+    try { await symlink(nmSrc, nmDst, 'junction'); } catch {}
   }
   return dir;
 }

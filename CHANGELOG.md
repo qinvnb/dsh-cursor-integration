@@ -2,7 +2,7 @@
 
 All notable changes to `dsh-cursor-integration` are documented in this file.
 
-## [0.2.1] — 2026-12-02 — Session-Level Account Binding, Dynamic Token Calibration, Cross-Channel Epoch Isolation & Compaction Hardening
+## [0.2.1] — 2026-12-03 — Session-Level Account Binding, Dynamic Token Calibration, Cross-Channel Epoch Isolation, Compaction Hardening & Unified Dock UI
 
 ### Account Pool, Capability Planning & Native Reuse Consistency
 - Added **session-level account binding** (`src/pool.js`, `src/adapter.js`, `src/index.js`): new sessions continue to use the unchanged `rank()` policy, while existing sessions stay bound to their current account across turns whenever in-memory Agent or disk checkpoint native state is genuinely reusable (preserving ~99% prompt cache hit rate without introducing arbitrary hysteresis thresholds).
@@ -29,8 +29,13 @@ All notable changes to `dsh-cursor-integration` are documented in this file.
 - Included `remote` (Local ↔ Remote SSH) execution boundary in `bridgeIdentity` so mid-tool boundary shifts trigger `execution_boundary_changed` semantic rebuilds and update `bridge.readSdkOutput`.
 - Optimized long-history sync hot paths without relaxing verification: `O(N)` `readSdkPromptAnchor` (99x fewer `eventAt` calls), streaming `historyIdentity` with frozen-revision prefix memoization, and mtime/size-validated checkpoint metadata caching.
 
+### UI & Repository Structure
+- Unified bottom dock quota ring geometry (`16×16`, `viewBox="0 0 20 20"`, `r=7`, `strokeWidth=2.8`) and `[ring] <percent> <label>` typography with the context pill (`client/usage-entry.js`, `client/context.js`, `src/usage/styles.js`).
+- Added horizontal progress bars (`role="progressbar"`) inside both the quota detail popup (all three categories with tone colors) and the context breakdown popup (3-color stacked breakdown + SDK measured prompt bar).
+- Updated plugin icon (`assets/icon.png`), moved `usage-entry.js` into `client/usage-entry.js`, and organized all test suites under `test/unit/` and `test/adversarial/`.
+
 ### Testing
-- Integrated `adversarial-tests/*.test.mjs` into `npm test` and `npm run check` alongside root unit tests and `IntegrationBench` tests (189 unit + 52 adversarial + 5 benchmark = **246 passing tests**).
+- Integrated `test/adversarial/*.test.mjs` into `npm test` and `npm run check` alongside `test/unit/*.test.mjs` and `IntegrationBench` tests (189 unit + 65 adversarial + 5 benchmark = **259 passing tests**).
 
 ## [0.2.0] — 2026-12-02 — Deep Architecture Optimization
 

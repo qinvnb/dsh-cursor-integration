@@ -28,7 +28,7 @@ export function parseArgs(argv) {
     maxTokens: 2_000_000,
     timeoutMs: 180_000,
     baselineDir: undefined,
-    baselineRef: 'HEAD',
+    baselineRef: 'v0.1.38',
     allowSpend: false,
     outDir: join(REPO_ROOT, 'bench', 'results'),
   };

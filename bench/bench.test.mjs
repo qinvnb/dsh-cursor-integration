@@ -50,7 +50,7 @@ test('Live mode refuses to run without explicit --allow-spend flag', async () =>
   );
 });
 
-test('Mock comparative run compares Arm C (baseline HEAD) vs Arm D (optimized) across all 13 scenarios and proves structural gains', async t => {
+test('Mock comparative run compares Arm C (baseline v0.1.38) vs Arm D (optimized) across all 13 scenarios and proves structural gains', async t => {
   const outDir = await mkdtemp(join(tmpdir(), 'dsh-bench-report-'));
   t.after(() => rm(outDir, { recursive: true, force: true }));
 
@@ -64,7 +64,7 @@ test('Mock comparative run compares Arm C (baseline HEAD) vs Arm D (optimized) a
     maxRequests: 500,
     maxTokens: 10_000_000,
     timeoutMs: 30_000,
-    baselineRef: 'HEAD',
+    baselineRef: 'v0.1.38',
     allowSpend: false,
     outDir,
   });
