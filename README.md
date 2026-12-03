@@ -168,8 +168,6 @@ npm run bench:live -- --allow-spend --arms A,B,C,D --model composer-2.5 --effort
 
 报告默认输出至 `bench/results/latest.json` 与 `bench/results/latest.md`；离线模式会将需真实模型验证的能力标记为 `Unverified Capabilities`。
 
-## 许可证与图标署名
+## 许可证
 
-项目代码采用 [MIT](LICENSE) 许可证。
-
-[鲸鱼娘图标](assets/icon.png) 为非官方同人改编：角色原型「溟月」由上善无形创作，[DeepSeek 女仆形象](https://www.pixiv.net/artworks/148186519) 由 ZipZipPipe 二次设计；本项目参考 [鲸鱼娘社区设定](https://treapgogo.github.io/deepseek-whale-girl/index.html) 重新绘制白底头像并加入光标。图标按 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) 协议共享。
+本项目采用 [MIT](LICENSE) 许可证。
