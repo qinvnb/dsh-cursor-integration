@@ -13,6 +13,7 @@ import { createCursorContextRoute, installCursorContextMeter } from '../../src/c
 import { agentSessionIdentity, historyIdentity, sessionConfigIdentity, stableHistory } from '../../src/native.js';
 import { createPool } from '../../src/pool.js';
 import { CursorTransport } from '../../src/transport.js';
+import { wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
 const assistant = (text, replayState) => ({
@@ -351,8 +352,7 @@ test('Adv-07.4: continuation hang, signal abort during identityChanged rebuild, 
   // Sub-case A: Stale aborted continuation emitting late path() must NOT overwrite newer turn's path(sessionId)!
   const paths = new Map();
   let triggerLatePath;
-  const sdkA = {
-    JsonlLocalAgentStore: class {},
+  const sdkA = wrapMockSdk({
     Agent: {
       create: async opts => ({
         agentId: 'a-path',
@@ -371,7 +371,7 @@ test('Adv-07.4: continuation hang, signal abort during identityChanged rebuild, 
         [Symbol.asyncDispose]: async () => {},
       }),
     },
-  };
+  });
   const trA = new CursorTransport({
     loadSDK: async () => sdkA,
     onPath: (sid, label) => paths.set(sid, label),
@@ -474,8 +474,7 @@ test('Adv-07.6: local <-> SSH workspace transition boundaries (turn-to-turn, mid
   let creates = 0;
   let resumes = 0;
   const seenRemote = [];
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Agent: {
       create: async opts => {
         creates++;
@@ -495,10 +494,10 @@ test('Adv-07.6: local <-> SSH workspace transition boundaries (turn-to-turn, mid
           [Symbol.asyncDispose]: async () => {},
         };
       },
-      resume: async () => {
+      resume: async id => {
         resumes++;
         return {
-          agentId: 'a-ssh-1',
+          agentId: id,
           async send() {
             return {
               async *stream() { yield { type: 'assistant', message: { content: [{ type: 'text', text: 'resumed-ssh' }] } }; },
@@ -509,7 +508,7 @@ test('Adv-07.6: local <-> SSH workspace transition boundaries (turn-to-turn, mid
         };
       },
     },
-  };
+  });
 
   // Sub-case A: Mid-tool continuation switching Local -> SSH via runtime-context snapshot ONLY (same system, model, tools)!
   const tr = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk, timeoutMs: 5000 });
@@ -579,4 +578,6 @@ test('Adv-07.6: local <-> SSH workspace transition boundaries (turn-to-turn, mid
   })) sRes.push(e);
   assert.equal(resumes, 1);
   assert.equal(sRes.find(e => e.type === 'lifecycle')?.recoveryMode, 'native_checkpoint_resume');
+  await tr.close();
+  await trRestart.close();
 });

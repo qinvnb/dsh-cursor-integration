@@ -9,6 +9,7 @@ import Ajv from 'ajv';
 import { LlmAdapter, LlmError, offloadedImageText } from '@deepseek-ai/dsh-llm';
 import { normalizeSdkUsage } from '../src/usage/normalize.js';
 import { BudgetExceededError } from './budget.mjs';
+import { wrapMockSdk } from '../test/helpers/sdk-checkpoint-fixture.mjs';
 
 export function safeWorkspacePath(cwd, inputPath) {
   if (typeof inputPath !== 'string' || !inputPath || inputPath.includes('\0')) {
@@ -390,7 +391,7 @@ function createScenarioMockSdk(scenario, metrics) {
     };
   }
 
-  return {
+  const mockSdk = {
     Cursor: {
       configure() {},
       models: {
@@ -422,6 +423,7 @@ function createScenarioMockSdk(scenario, metrics) {
       },
     },
   };
+  return wrapMockSdk(mockSdk);
 }
 
 /**

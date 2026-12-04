@@ -8,6 +8,7 @@ import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm';
 import { defineAdapter } from '../../src/adapter.js';
 import { createPool } from '../../src/pool.js';
 import { CursorTransport } from '../../src/transport.js';
+import { wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const catalog = [{
   id: 'model', parameters: [{ id: 'context', values: [{ value: '8k' }, { value: '64k' }] }], variants: [],
@@ -42,8 +43,7 @@ function gate() {
 }
 
 function textSdk(send, create = () => {}) {
-  return {
-    JsonlLocalAgentStore: class {},
+  return wrapMockSdk({
     Agent: { create: async options => {
       await create(options);
       return {
@@ -55,7 +55,7 @@ function textSdk(send, create = () => {}) {
         async [Symbol.asyncDispose]() {},
       };
     } },
-  };
+  });
 }
 
 test('a turn delayed before routing cannot overwrite the newer binding or idle state', async t => {
@@ -265,8 +265,7 @@ test('native recovery distinguishes SDK error contracts and preserves already-re
       let sends = 0;
       let failovers = 0;
       const transport = new CursorTransport({
-        loadSDK: async () => ({
-          JsonlLocalAgentStore: class {},
+        loadSDK: async () => wrapMockSdk({
           Agent: { create: async () => ({
             agentId: String(++creates),
             async send() {
@@ -343,4 +342,5 @@ test('a disk-resumed Agent that reports terminal not-found reroutes before sendi
   assert.equal(created, 1);
   assert.equal(rebuilt.length, 1);
   assert.match(rebuilt[0], /first/);
+  await transport.close();
 });

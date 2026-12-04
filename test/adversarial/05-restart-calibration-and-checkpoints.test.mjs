@@ -10,6 +10,7 @@ import { installCursorContextMeter } from '../../src/context.js';
 import { agentSessionIdentity, historyIdentity, sessionConfigIdentity, stableHistory } from '../../src/native.js';
 import { createPool } from '../../src/pool.js';
 import { CursorTransport } from '../../src/transport.js';
+import { makeVerifiedCheckpointMeta, seedPublishedCheckpoint, wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
 const assistant = (text, replayState) => ({
@@ -194,7 +195,7 @@ test('Adv-05.3: crash recovery (idle-<deadPid>) & sweep() cleanup of stale busy/
   for (const f of await readdir(cpDir)) if (f.startsWith('busy-')) await rm(join(cpDir, f));
   await writeFile(
     join(cpDir, `idle-${deadPid}-${Date.now()}-11111111-1111-1111-1111-111111111111.json`),
-    JSON.stringify({
+    JSON.stringify(makeVerifiedCheckpointMeta({
       agentId: 'agent-crashed-idle',
       accountRef: 'acct-a',
       configIdentity: cfgId,
@@ -202,7 +203,7 @@ test('Adv-05.3: crash recovery (idle-<deadPid>) & sweep() cleanup of stale busy/
       baseModelId: 'claude',
       committedLength: stableHistory(msgs).length,
       committed: historyIdentity(stableHistory(msgs)),
-    }),
+    })),
   );
 
   // Also create stale busy-<deadPid> and stale claim.lock directories that sweep() must purge
@@ -274,7 +275,7 @@ test('Adv-05.4: cold-restart aliased model (sonnet-latest -> claude-4.5-sonnet) 
   // 1) Pre-restart: seal checkpoint under canonical id 'claude-4.5-sonnet' on acct-a
   const committed = [systemMsg('Sys'), user('Hi'), assistant('Hello')];
   const cpDir = await newDirectory(root, 'sess-alias-cold');
-  await publish(cpDir, {
+  await seedPublishedCheckpoint(cpDir, {
     agentId: 'agent-alias-1',
     accountRef: 'acct-a',
     configIdentity: sessionConfigIdentity({ model: { id: 'claude-4.5-sonnet' }, tools: [], messages: committed, sessionId: 'sess-alias-cold' }),
@@ -303,8 +304,7 @@ test('Adv-05.4: cold-restart aliased model (sonnet-latest -> claude-4.5-sonnet) 
   t.after(() => coldPool.close());
 
   let resumed = 0;
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Cursor: { models: { list: async () => catalog } },
     Agent: {
       resume: async () => {
@@ -331,7 +331,7 @@ test('Adv-05.4: cold-restart aliased model (sonnet-latest -> claude-4.5-sonnet) 
         [Symbol.asyncDispose]: async () => {},
       }),
     },
-  };
+  });
 
   const tr = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk });
   t.after(() => tr.close());
@@ -358,6 +358,7 @@ test('Adv-05.4: cold-restart aliased model (sonnet-latest -> claude-4.5-sonnet) 
   assert.equal(resumed, 1, 'Cold restart before pool.refresh() must resolve alias and resume checkpoint on acct-a');
   assert.equal(fin.replayState.response.accountRef, 'acct-a');
   assert.equal(fin.replayState.response.lifecycle.recoveryMode, 'native_checkpoint_resume');
+  await tr.close();
 });
 
 test('Adv-05.5: multiple checkpoints on disk (corrupt, expired, older vs newer committedLength)', async t => {
@@ -402,19 +403,19 @@ test('Adv-05.5: multiple checkpoints on disk (corrupt, expired, older vs newer c
   const tNew = Date.now();
   await writeFile(
     join(olderDir, `ready-${tOld}-00000000-0000-0000-0000-000000000003.json`),
-    JSON.stringify({ agentId: 'older-len-1', committedLength: 1, committed: historyIdentity(userChain.slice(0, 1)) }),
+    JSON.stringify(makeVerifiedCheckpointMeta({ agentId: 'older-len-1', committedLength: 1, committed: historyIdentity(userChain.slice(0, 1)) })),
   );
 
   const newerDir = await newDirectory(root, 'sess-multi-2');
   for (const f of await readdir(newerDir)) if (f.startsWith('busy-')) await rm(join(newerDir, f));
   await writeFile(
     join(newerDir, `ready-${tNew}-00000000-0000-0000-0000-000000000004.json`),
-    JSON.stringify({ agentId: 'newer-len-2', committedLength: 2, committed: historyIdentity(userChain.slice(0, 2)) }),
+    JSON.stringify(makeVerifiedCheckpointMeta({ agentId: 'newer-len-2', committedLength: 2, committed: historyIdentity(userChain.slice(0, 2)) })),
   );
 
   // Also valid dir for sess-multi alongside corrupt & expired
   const validDir = await newDirectory(root, 'sess-multi');
-  await publish(validDir, { agentId: 'valid-agent', committedLength: 2, committed: historyIdentity(stableHistory(msgs2)) });
+  await publish(validDir, makeVerifiedCheckpointMeta({ agentId: 'valid-agent', committedLength: 2, committed: historyIdentity(stableHistory(msgs2)) }));
 
   const claimedValid = await claim(root, 'sess-multi', data => data.committed === historyIdentity(stableHistory(msgs2)));
   assert.equal(claimedValid?.agentId, 'valid-agent', 'claim() must skip corrupt & expired dirs and claim valid checkpoint');

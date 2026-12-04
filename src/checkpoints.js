@@ -3,8 +3,9 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, unlink, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
+import { CHECKPOINT_STORE_VERSION, isVerifiedCheckpointMetadata } from './checkpoint-store.js';
 
-export const checkpointRoot = join(homedir(), '.dsh', 'storages', 'dsh-cursor-integration', 'checkpoints-v1');
+export const checkpointRoot = join(homedir(), '.dsh', 'storages', 'dsh-cursor-integration', 'checkpoints-' + CHECKPOINT_STORE_VERSION);
 const ttl = 7 * 86400000;
 const generation = /^[a-f0-9]{32}-[a-f0-9-]{36}$/;
 const ready = /^ready-(\d+)-[a-f0-9-]{36}\.json$/;
@@ -143,7 +144,11 @@ export async function claim(root, id, matches, miss = () => {}) {
     try {
       const file = join(directory, marker);
       const data = JSON.parse(await readFile(file, 'utf8'));
-      if (typeof data.agentId !== 'string' || !matches(data)) continue;
+      if (!isVerifiedCheckpointMetadata(data)) {
+        miss('检查点存储版本不兼容或未通过验证', 'checkpoint_store_incompatible');
+        continue;
+      }
+      if (!matches(data)) continue;
       invalidateMetaCache(directory);
       await rename(file, join(directory, owner));
       return { directory, agentId: data.agentId, committedLength: data.committedLength, metadata: data };
@@ -169,7 +174,7 @@ export function hasUsableCheckpointSync(root, id, { baseModelId, accountRef, mat
     if (!candidate || nowMs - candidate.time > ttl) return false;
     try {
       const data = readCachedMarkerSync(directory, candidate.marker);
-      if (typeof data?.agentId !== 'string') return false;
+      if (!isVerifiedCheckpointMetadata(data)) return false;
       if (baseModelId && typeof data.baseModelId === 'string' && data.baseModelId !== baseModelId) return false;
       if (accountRef && typeof data.accountRef === 'string' && data.accountRef !== accountRef) return false;
       if (typeof matches === 'function' && !matches(data)) return false;
@@ -205,7 +210,7 @@ export function hasUsableCheckpointSync(root, id, { baseModelId, accountRef, mat
   for (const { directory, marker } of candidates) {
     try {
       const data = readCachedMarkerSync(directory, marker);
-      if (typeof data?.agentId !== 'string') continue;
+      if (!isVerifiedCheckpointMetadata(data)) continue;
       if (baseModelId && typeof data.baseModelId === 'string' && data.baseModelId !== baseModelId) continue;
       if (accountRef && typeof data.accountRef === 'string' && data.accountRef !== accountRef) continue;
       if (typeof matches === 'function' && !matches(data)) continue;
@@ -253,6 +258,19 @@ function processGone(pid) {
   try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; }
 }
 
+async function directorySize(dir, depth = 0) {
+  if (depth > 4) return 0;
+  let list;
+  try { list = await readdir(dir, { withFileTypes: true }); } catch { return 0; }
+  let total = 0;
+  for (const entry of list) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) total += await directorySize(full, depth + 1);
+    else if (entry.isFile()) total += (await stat(full).catch(() => null))?.size ?? 0;
+  }
+  return total;
+}
+
 export async function sweep(root) {
   const idle = [];
   for (const directory of await entries(root)) {
@@ -285,11 +303,7 @@ export async function sweep(root) {
   let bytes = 0, retained = 0;
   const sorted = idle.sort((a, b) => b.time - a.time);
   for (const { directory, marker, time } of sorted) {
-    let size = 0;
-    const state = join(directory, 'state');
-    for (const name of ['agents', 'runs', 'run_events', 'checkpoints']) {
-      size += (await stat(join(state, name + '.ndjson')).catch(() => null))?.size ?? 0;
-    }
+    const size = await directorySize(join(directory, 'state'));
     if (retained < 32 && bytes + size <= 1024 ** 3 && Date.now() - time <= ttl) {
       bytes += size; retained++; continue;
     }

@@ -5,15 +5,16 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {CursorTransport} from '../../src/transport.js';
 import {buildCursorPrompt} from '../../src/request-context.js';
+import {wrapMockSdk} from '../helpers/sdk-checkpoint-fixture.mjs';
 const msg=(role,text)=>({role,content:[{type:'text',text}]});
 const image={role:'user',content:[{type:'image',attachment:{attachmentId:'fixture'}}]};
 function fixture(root){
  const seen={creates:0,resumes:0,prompts:[],paths:[]};
- const sdk={JsonlLocalAgentStore:class{},Agent:{create:async()=>{
+ const sdk=wrapMockSdk({Agent:{create:async()=>{
   const id='agent-'+(++seen.creates);return {agentId:id,send:async prompt=>{
    seen.prompts.push(prompt);return {async *stream(){yield {type:'assistant',message:{content:[{type:'text',text:'answer'}]}};},wait:async()=>({status:'finished'})};
   },async [Symbol.asyncDispose](){}};
- },resume:async()=>{seen.resumes++;throw Error('old checkpoint must not be resumed');}}};
+ },resume:async()=>{seen.resumes++;throw Error('old checkpoint must not be resumed');}}});
  const transport=()=>new CursorTransport({checkpointRoot:root,loadSDK:async()=>sdk,onPath:(_id,text)=>seen.paths.push(text)});
  const request={apiKey:'fixture',sessionId:'s',model:{id:'m'},tools:[],validate:()=>true};
  const run=async(t,messages,extra={})=>{for await(const e of t.stream({...request,messages,prompt:()=>buildCursorPrompt({messages}),...extra}))void e;};

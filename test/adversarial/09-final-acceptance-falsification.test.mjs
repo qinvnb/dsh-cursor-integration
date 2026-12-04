@@ -11,6 +11,7 @@ import { extractSurfaceMessages, installCursorContextMeter } from '../../src/con
 import { agentSessionIdentity, historyIdentity, sessionConfigIdentity, stableHistory } from '../../src/native.js';
 import { createPool } from '../../src/pool.js';
 import { CursorTransport } from '../../src/transport.js';
+import { makeVerifiedCheckpointMeta, seedPublishedCheckpoint, wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 import { normalizeAccount } from '../../src/usage/account.js';
 
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
@@ -86,24 +87,24 @@ test('Adv-09.1: realistic tokenMeter.measure() + canReuseNative latency when non
   const cfgId = sessionConfigIdentity({ model: { id: 'claude' }, tools: header.tools, messages, sessionId });
   for (let k = 0; k < 9; k++) {
     const d = await newDirectory(root, sessionId);
-    await publish(d, {
+    await publish(d, makeVerifiedCheckpointMeta({
       agentId: 'old-' + k,
       accountRef: 'acct-a',
       baseModelId: 'claude',
       configIdentity: 'mismatch-' + k,
       committedLength: 10,
       committed: 'bad',
-    });
+    }));
   }
   const goodDir = await newDirectory(root, sessionId);
-  await publish(goodDir, {
+  await publish(goodDir, makeVerifiedCheckpointMeta({
     agentId: 'good-agent',
     accountRef: 'acct-a',
     baseModelId: 'claude',
     configIdentity: cfgId,
     committedLength: stableHistory(messages).length,
     committed: historyIdentity(stableHistory(messages)),
-  });
+  }));
 
   const baseMeter = {
     measure: () => ({
@@ -188,14 +189,14 @@ test('Adv-09.2: end-to-end immutable user/message + image/offload event + stream
 
   // Verify checkpoint sealed from Turn 2's offloaded history matches extractSurfaceMessages() under requireAccountMatch=true
   const cpDir = await newDirectory(root, 'sess-offload-e2e');
-  await publish(cpDir, {
+  await publish(cpDir, makeVerifiedCheckpointMeta({
     agentId: 'agent-offload',
     accountRef: 'acct-a',
     baseModelId: 'claude',
     configIdentity: sessionConfigIdentity({ model: { id: 'claude' }, tools: [], messages: extracted, sessionId: 'sess-offload-e2e' }),
     committedLength: stableHistory(extracted).length,
     committed: historyIdentity(stableHistory(extracted)),
-  });
+  }));
 
   const tr = new CursorTransport({ checkpointRoot: root, loadSDK: async () => ({}) });
   t.after(() => tr.close());
@@ -218,8 +219,7 @@ test('Adv-09.3: live idle agent throwing AgentNotFoundError/UnknownAgentError on
 
   const createdOn = [];
   let sendCount = 0;
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Cursor: { models: { list: async () => [{ id: 'claude', displayName: 'Claude', parameters: [], variants: [] }] } },
     Agent: {
       create: async opts => {
@@ -244,7 +244,7 @@ test('Adv-09.3: live idle agent throwing AgentNotFoundError/UnknownAgentError on
         };
       },
     },
-  };
+  });
 
   const tr = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk });
   t.after(() => tr.close());
@@ -275,6 +275,7 @@ test('Adv-09.3: live idle agent throwing AgentNotFoundError/UnknownAgentError on
 
   assert.equal(fin2.reason.kind, 'stop', `Expected TOCTOU reroute to acct-b when stream() throws UnknownAgentError on first frame, got ${JSON.stringify(fin2.reason)}`);
   assert.equal(fin2.replayState.response.accountRef, 'acct-b');
+  await tr.close();
 });
 
 test('Adv-09.4: classifyQuota treats onDemand enabled with $0 spend limit (limit:0, percent:null) as hard_exhausted', async t => {
@@ -349,7 +350,7 @@ test('Adv-09.5: checkSemanticRebuildBudget accounts for dense CJK inside tool-ca
   ];
 
   const dir = await newDirectory(root, 'sess-cjk-tc');
-  await publish(dir, {
+  await seedPublishedCheckpoint(dir, {
     agentId: 'agent-big',
     accountRef: 'acct-big',
     configIdentity: sessionConfigIdentity({ model: { id: 'm' }, tools: [{ name: 'write_file' }], messages: history, sessionId: 'sess-cjk-tc' }),

@@ -10,6 +10,7 @@ import { extractSurfaceMessages, installCursorContextMeter } from '../../src/con
 import { historyIdentity, sessionConfigIdentity, stableHistory } from '../../src/native.js';
 import { buildCursorPrompt } from '../../src/request-context.js';
 import { CursorTransport } from '../../src/transport.js';
+import { makeVerifiedCheckpointMeta } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 function buildLongSession(msgCount, payloadBytesPerMsg) {
   const header = { config: { provider: 'cursor', model: 'claude' }, tools: [{ name: 'read_file', parameters: { type: 'object' } }] };
@@ -87,24 +88,24 @@ test('Adv-06.1: long-history tokenMeter.measure() + canReuseNative latency and m
     const cfgId = sessionConfigIdentity({ model: { id: 'claude' }, tools: header.tools, messages, sessionId });
     for (let k = 0; k < 9; k++) {
       const d = await newDirectory(root, sessionId);
-      await publish(d, {
+      await publish(d, makeVerifiedCheckpointMeta({
         agentId: 'old-' + k,
         accountRef: 'acct-a',
         baseModelId: 'claude',
         configIdentity: 'mismatch-' + k,
         committedLength: 10,
         committed: 'bad',
-      });
+      }));
     }
     const goodDir = await newDirectory(root, sessionId);
-    await publish(goodDir, {
+    await publish(goodDir, makeVerifiedCheckpointMeta({
       agentId: 'good-agent',
       accountRef: 'acct-a',
       baseModelId: 'claude',
       configIdentity: cfgId,
       committedLength: stableHistory(messages).length,
       committed: historyIdentity(stableHistory(messages)),
-    });
+    }));
 
     const baseMeter = {
       measure: () => ({

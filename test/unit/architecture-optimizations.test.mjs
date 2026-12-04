@@ -21,6 +21,7 @@ import { sdkOutputReader } from '../../src/tool-output.js';
 import { CursorTransport } from '../../src/transport.js';
 import { extractSingleCallContextTokens, normalizeSdkUsage } from '../../src/usage/normalize.js';
 import { createToolValidator } from '../../src/validation.js';
+import { makeVerifiedCheckpointMeta, seedPublishedCheckpoint, wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
 const assistant = text => ({ role: 'assistant', content: [{ type: 'text', text }] });
@@ -521,8 +522,7 @@ test('ops_inspect_local_file reads local spilled Cursor agent-tools output in SS
 test('live agent natively reuses across dynamic tools, same-model param changes, and workspace cd with reportedWorkspacePath', async () => {
   const createOpts = [];
   const sendCalls = [];
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Agent: {
       create: async opts => {
         createOpts.push(opts);
@@ -541,7 +541,7 @@ test('live agent natively reuses across dynamic tools, same-model param changes,
         };
       },
     },
-  };
+  });
   const transport = new CursorTransport({ loadSDK: async () => sdk, timeoutMs: 5000 });
   const toolA = { name: 'tool_a', parameters: { type: 'object' } };
   const toolB = { name: 'tool_b', parameters: { type: 'object' } };
@@ -613,10 +613,8 @@ test('onConnectionStateChange pauses inactivity watchdog during reconnecting and
               sendOpts.local.onConnectionStateChange({ state: 'reconnecting', attempt: 1, trigger: { errorClass: 'RetriableError', stallAborted: true } });
               await delay(200);
               sendOpts.local.onConnectionStateChange({ state: 'connected' });
-              // Emit summary through BOTH onDelta AND run.stream() to verify zero double-counting!
-              await sendOpts.onDelta?.({ update: { type: 'summary-started' } });
+              // The SDK publishes summary transitions on run.stream().
               yield { type: 'summary', status: 'running' };
-              await sendOpts.onDelta?.({ update: { type: 'summary-completed', failed: false, fallback: false } });
               yield { type: 'summary', status: 'completed', fallback: false };
               yield { type: 'assistant', message: { content: [{ type: 'text', text: 'survived reconnect' }] } };
             },
@@ -684,8 +682,7 @@ test('post-compaction semantic rebuild retires stale superseded disk checkpoints
   const root = await mkdtemp(join(tmpdir(), 'retire-cp-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   let creates = 0;
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Agent: {
       create: async () => ({
         agentId: 'a-' + (++creates),
@@ -698,7 +695,7 @@ test('post-compaction semantic rebuild retires stale superseded disk checkpoints
         async [Symbol.asyncDispose]() {},
       }),
     },
-  };
+  });
   const t1 = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk });
   const m1 = [user('turn 1')];
   for await (const e of t1.stream({ apiKey: 'k', sessionId: 's-retire', model: { id: 'm' }, messages: m1, prompt: 'turn 1' })) void e;
@@ -978,8 +975,8 @@ test('SDK auto-summarization clears stale pre-summary promptTokens and does not 
                   usage: { inputTokens: 150000, outputTokens: 500, cacheReadTokens: 100000, cacheWriteTokens: 0 },
                 },
               });
-              await sendOpts.onDelta?.({ update: { type: 'summary-started' } });
-              await sendOpts.onDelta?.({ update: { type: 'summary-completed', failed: false, fallback: false } });
+              yield { type: 'summary', status: 'running' };
+              yield { type: 'summary', status: 'completed', fallback: false };
               await opts.local.customTools.work.execute({}, { toolCallId: 'sum-t1' });
               await sendOpts.onDelta?.({
                 update: {
@@ -1268,6 +1265,7 @@ test('P1-2: context meter separates SDK physical budget (native reuse/continuati
     sessionId: 'sess-p1-2',
     closed: false,
     controller: new AbortController(),
+    verifiedCheckpoint: makeVerifiedCheckpointMeta().verified,
     request: { model: { id: 'claude' } },
   };
   transport.idle.set('sess-p1-2', fakeIdle);
@@ -1292,7 +1290,7 @@ test('P1-2: context meter separates SDK physical budget (native reuse/continuati
   plannedAccount = 'acct-a';
   transport.idle.clear();
   const cpDir = await newDirectory(root, 'sess-p1-2');
-  await publish(cpDir, { agentId: 'agent-cp', baseModelId: 'claude', committedLength: 2 });
+  await publish(cpDir, makeVerifiedCheckpointMeta({ agentId: 'agent-cp', baseModelId: 'claude', committedLength: 2 }));
   assert.equal(hasUsableCheckpointSync(root, 'sess-p1-2', { baseModelId: 'claude' }), true);
   assert.equal(hasUsableCheckpointSync(root, 'sess-p1-2', { baseModelId: 'other-model' }), false);
   const validCheckpoint = baseMeter.measure(session);
@@ -1491,7 +1489,7 @@ test('0.2.1 exact native reusability check rejects mismatched account/config/his
     sessionId: 'sess-exact',
   });
   const cpDir = await newDirectory(root, 'sess-exact');
-  await publish(cpDir, {
+  await seedPublishedCheckpoint(cpDir, {
     agentId: 'agent-1',
     accountRef: 'acct-a',
     configIdentity: cfgId,
@@ -1499,7 +1497,7 @@ test('0.2.1 exact native reusability check rejects mismatched account/config/his
     baseModelId: 'gemini-4-neon',
     committedLength: stableHistory(committedMsgs).length,
     committed: historyIdentity(stableHistory(committedMsgs)),
-  });
+  }, { promptText: 'Hello', assistantText: 'Hi' });
 
   const transport = new CursorTransport({ checkpointRoot: root, loadSDK: async () => ({}) });
   t.after(() => transport.close());

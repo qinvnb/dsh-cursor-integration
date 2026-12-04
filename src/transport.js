@@ -3,6 +3,7 @@ import { RuntimeSession } from './runtime.js';
 import { bounded, ProviderError } from './provider.js';
 import { agentSessionIdentity, bridgeIdentity, createHistoryHasher, historyIdentity, stableHistory, isPrunedHistory } from './native.js';
 import { claim, hasUsableCheckpointSync, publish } from './checkpoints.js';
+import { openCheckpointStore } from './checkpoint-store.js';
 import { extractWorkspacePath, isRemoteContext, latestRuntimeContext } from './request-context.js';
 import { describeCatalogFailure } from './network.js';
 
@@ -41,6 +42,31 @@ function raceBounded(promise, { timeoutMs = 5000, signal } = {}) {
   });
 }
 
+function matchHistoryBoundary(candidate, hasher, requestImages, { allowExactLength = false, checkImages = true } = {}) {
+  const history = hasher.history;
+  const size = candidate?.committedLength;
+  if (!Number.isSafeInteger(size) || size < 1) {
+    return { ok: false, kind: 'append_mismatch' };
+  }
+  if (size > history.length) {
+    return { ok: false, kind: 'rewritten' };
+  }
+  if (!allowExactLength && size === history.length) {
+    return { ok: false, kind: 'append_mismatch' };
+  }
+  if (candidate.committed !== hasher.hashPrefix(size)) {
+    return { ok: false, kind: 'rewritten' };
+  }
+  const suffix = history.slice(size);
+  if (!suffix.every(m => m.role === 'user')) {
+    return { ok: false, kind: 'append_mismatch' };
+  }
+  if (checkImages && !suffixImagesResolvable(suffix, requestImages)) {
+    return { ok: false, kind: 'unresolved_image' };
+  }
+  return { ok: true, suffix };
+}
+
 function matchesReusableCandidate(candidate, probe = {}, hasher) {
   if (!candidate || typeof candidate !== 'object') return false;
   const {
@@ -76,15 +102,11 @@ function matchesReusableCandidate(candidate, probe = {}, hasher) {
     if (candidateModelId && candidateModelId !== baseModelId) return false;
   }
   if (Array.isArray(messages)) {
-    const h = hasher ?? createHistoryHasher(messages);
-    const history = h.history;
-    const size = candidate.committedLength;
-    if (!Number.isSafeInteger(size) || size < 1) return false;
-    if (allowExactLength ? size > history.length : size >= history.length) return false;
-    if (candidate.committed !== h.hashPrefix(size)) return false;
-    const suffix = history.slice(size);
-    if (!suffix.every(m => m.role === 'user')) return false;
-    if (images !== undefined && !suffixImagesResolvable(suffix, images)) return false;
+    const boundary = matchHistoryBoundary(candidate, hasher ?? createHistoryHasher(messages), images, {
+      allowExactLength,
+      checkImages: images !== undefined,
+    });
+    if (!boundary.ok) return false;
   }
   return true;
 }
@@ -92,6 +114,8 @@ function matchesReusableCandidate(candidate, probe = {}, hasher) {
 export class CursorTransport {
   constructor(options = {}) {
     this.loadSDK = options.loadSDK ?? (() => import('@cursor/sdk'));
+    this.loadSqliteStore = options.loadSqliteStore ?? (() => import('@cursor/sdk/sqlite'));
+    this.openStore = options.openStore ?? ((directory, opts) => openCheckpointStore(directory, { ...opts, loadSqliteStore: this.loadSqliteStore }));
     this.timeoutMs = options.timeoutMs ?? 1800000;
     this.continuationTTLMs = options.continuationTTLMs ?? Math.max(this.timeoutMs, 4 * 60 * 60 * 1000);
     this.catalogTimeoutMs = options.catalogTimeoutMs ?? 30000;
@@ -276,7 +300,7 @@ export class CursorTransport {
     if (!probe.excludeContinuation && this.hasActiveContinuation(sessionId)) return 'continuation';
     const hasher = Array.isArray(probe.messages) ? createHistoryHasher(probe.messages) : undefined;
     const cached = this.idle.get(sessionId);
-    if (cached && !cached.closed && !cached.controller.signal.aborted && matchesReusableCandidate(cached, probe, hasher)) {
+    if (cached && !cached.closed && !cached.controller.signal.aborted && cached.verifiedCheckpoint && matchesReusableCandidate(cached, probe, hasher)) {
       return 'idle';
     }
     if (this.checkpointRoot && hasUsableCheckpointSync(this.checkpointRoot, sessionId, {
@@ -289,7 +313,7 @@ export class CursorTransport {
     }
     const peerCached = probe.peerTransport?.idle?.get(sessionId);
     if (peerCached && !peerCached.closed && !peerCached.controller.signal.aborted &&
-      peerCached.persistent && peerCached.checkpoint &&
+      peerCached.persistent && peerCached.checkpoint && peerCached.verifiedCheckpoint &&
       matchesReusableCandidate(peerCached, probe, hasher)) {
       return 'peer_idle';
     }
@@ -459,13 +483,10 @@ export class CursorTransport {
     let reason = '未找到可用检查点', reasonCode = 'no_checkpoint', saved;
     if (cached) {
       this.idle.delete(request.sessionId); clearTimeout(cached.idleTimer);
-      const suffix = history.slice(cached.committedLength);
-      const prefixMatches = cached.committed === hasher.hashPrefix(cached.committedLength);
-      const suffixValid = suffix.length > 0 && suffix.every(m => m.role === 'user');
-      const imagesOk = suffixImagesResolvable(suffix, request.images);
-      if (cached.agentIdentity === nextAgentIdentity && prefixMatches && suffixValid && imagesOk) {
+      const boundary = matchHistoryBoundary(cached, hasher, request.images);
+      if (cached.agentIdentity === nextAgentIdentity && boundary.ok) {
         try {
-          await cached.activate(request, suffix, { workspace, workspacePath, epoch });
+          await cached.activate(request, boundary.suffix, { workspace, workspacePath, epoch });
           if (epoch !== undefined && this.getSessionEpoch(request.sessionId) !== epoch) {
             cached.superseded = true;
             cached.checkpoint = undefined;
@@ -498,12 +519,12 @@ export class CursorTransport {
         } else if (cached.agentIdentity !== nextAgentIdentity) {
           reason = '账号、模型或系统提示已变化';
           reasonCode = 'identity_changed';
-        } else if (!prefixMatches) {
+        } else if (boundary.kind === 'rewritten') {
           reason = '历史已压缩、裁剪或修改';
           reasonCode = 'history_rewritten';
           // Discard superseded pre-compaction checkpoint directly instead of publishing it back to disk.
           cached.checkpoint = undefined;
-        } else if (!imagesOk) {
+        } else if (boundary.kind === 'unresolved_image') {
           reason = '新增消息含未解析图片';
           reasonCode = 'unresolved_image_input';
         } else {
@@ -528,21 +549,19 @@ export class CursorTransport {
             }
             return false;
           }
-          const size = data.committedLength;
-          const prefixHash = Number.isSafeInteger(size) && size >= 1 && size < history.length ? hasher.hashPrefix(size) : null;
-          if (!prefixHash || data.committed !== prefixHash || !history.slice(size).every(m => m.role === 'user')) {
-            const rewritten = Boolean(prefixHash && data.committed !== prefixHash);
-            if (rewritten || !preserveReason) {
-              reason = '历史与检查点不匹配';
-              reasonCode = rewritten ? 'history_rewritten' : 'checkpoint_history_mismatch';
-            }
-            return false;
-          }
-          const suffix = history.slice(size);
-          if (!suffixImagesResolvable(suffix, request.images)) {
-            if (!preserveReason) {
-              reason = '新增消息含未解析图片';
-              reasonCode = 'unresolved_image_input';
+          const boundary = matchHistoryBoundary(data, hasher, request.images);
+          if (!boundary.ok) {
+            if (boundary.kind === 'unresolved_image') {
+              if (!preserveReason) {
+                reason = '新增消息含未解析图片';
+                reasonCode = 'unresolved_image_input';
+              }
+            } else {
+              const rewritten = boundary.kind === 'rewritten';
+              if (rewritten || !preserveReason) {
+                reason = '历史与检查点不匹配';
+                reasonCode = rewritten ? 'history_rewritten' : 'checkpoint_history_mismatch';
+              }
             }
             return false;
           }
@@ -608,10 +627,18 @@ export class CursorTransport {
       await session.dispose();
       return;
     }
-    await session.seal(committed, historyIdentity(committed));
-    if (this.closed || !this.isCurrentEpoch(session)) {
+    const assistantText = content
+      .filter(p => p?.type === 'text' && typeof p.text === 'string')
+      .map(p => p.text)
+      .join('');
+    session.sealing = session.seal(committed, historyIdentity(committed), { assistantText });
+    const sealed = await bounded(() => session.sealing, {
+      signal: session.controller.signal, timeoutMs: 5000,
+    }).catch(() => undefined);
+    if (!sealed?.verified || this.closed || !this.isCurrentEpoch(session)) {
       session.superseded = true;
       session.checkpoint = undefined;
+      session.verifiedCheckpoint = undefined;
       await session.dispose();
       return;
     }
@@ -817,10 +844,10 @@ export class CursorTransport {
       session.bridge.close();
       session.controller.abort();
     }
-    const teardown = Promise.allSettled(sessions.map(session => this.settleSession(session, { timeoutMs: 5000 })));
+    const teardown = (async () => {
+      await Promise.allSettled(sessions.map(session => session.dispose()));
+      await Promise.allSettled([...this.retirements]);
+    })();
     await raceBounded(teardown, { timeoutMs: 5000 });
-    if (this.retirements.size) {
-      await raceBounded(Promise.allSettled([...this.retirements]), { timeoutMs: 5000 });
-    }
   }
 }

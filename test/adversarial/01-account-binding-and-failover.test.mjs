@@ -7,6 +7,7 @@ import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm';
 import { defineAdapter } from '../../src/adapter.js';
 import { createPool } from '../../src/pool.js';
 import { CursorTransport } from '../../src/transport.js';
+import { wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 import { sessionConfigIdentity } from '../../src/native.js';
 import { normalizeAccount } from '../../src/usage/account.js';
 
@@ -73,8 +74,7 @@ test('Adv-01.1: same-tier quota reordering (onDemand & Included) keeps native se
   let creates = 0;
   let resumes = 0;
   const keysUsed = [];
-  const makeSdk = () => ({
-    JsonlLocalAgentStore: class {},
+  const makeSdk = () => wrapMockSdk({
     Cursor: { models: { list: async () => models } },
     Agent: {
       create: async opts => {
@@ -173,6 +173,7 @@ test('Adv-01.1: same-tier quota reordering (onDemand & Included) keeps native se
   await pool.refresh();
   assert.equal(pool.plannedRef('composer-2'), 'acct-b');
   assert.equal(pool.plannedRef('composer-2', { sessionAccountRef: 'acct-a', nativeReusable: true }), 'acct-a');
+  await transport.close();
 });
 
 test('Adv-01.2: Included > onDemand and hard-exhaustion guardrails under transient usage-poll error (cached data retained)', async t => {
@@ -348,8 +349,7 @@ test('Adv-01.4: cooldown expiry, catalog drop, manual choose/release, and proxy-
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const events = [];
-  const makeSdk = label => ({
-    JsonlLocalAgentStore: class {},
+  const makeSdk = label => wrapMockSdk({
     Cursor: { models: { list: async () => modelsAll } },
     Agent: {
       create: async opts => ({
@@ -362,8 +362,8 @@ test('Adv-01.4: cooldown expiry, catalog drop, manual choose/release, and proxy-
         },
         [Symbol.asyncDispose]: async () => {},
       }),
-      resume: async (_id, opts) => ({
-        agentId: `resumed-${label}-${opts.apiKey}`,
+      resume: async (id, _opts) => ({
+        agentId: id,
         async send() {
           return {
             async *stream() { yield { type: 'assistant', message: { content: [{ type: 'text', text: 'ok' }] } }; },
@@ -424,4 +424,6 @@ test('Adv-01.4: cooldown expiry, catalog drop, manual choose/release, and proxy-
     'native_checkpoint_resume',
     'Switching route preference (proxy -> direct) should resume disk checkpoint on directTransport!',
   );
+  await proxyTransport.close();
+  await directTransport.close();
 });

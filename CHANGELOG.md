@@ -2,6 +2,13 @@
 
 All notable changes to `dsh-cursor-integration` are documented in this file.
 
+## [0.2.2] — 2026-12-04 — Durable SQLite Checkpoints and Native Session Recovery
+
+- Use the official SDK SQLite store with `persistRunEvents: false` to reduce checkpoint write amplification. DSH history remains the source for semantic rebuilds.
+- Seal the SDK's persisted agent and run pointers together with the exact prompt and final reply. Use the SDK root decoder, verify full prefix digests and check the active tool-call suffix and summary archive references. Pre-resume verification checks the root's content hash and enumerates the blob index without hydrating historical message bodies.
+- Keep a checkpoint generation owned while SDK operations are pending. Drain and close the store before publishing an eligible generation, and retire late opens and cancellations without making their directories claimable.
+- Store verified SQLite generations under `checkpoints-sqlite-v2`. Older JSONL and candidate SQLite layouts remain isolated for rollback. An unavailable or invalid generation falls back through the existing DSH history, account and budget checks.
+
 ## [0.2.1] — 2026-12-03 — Session-Level Account Binding, Dynamic Token Calibration, Cross-Channel Epoch Isolation, Compaction Hardening & Unified Dock UI
 
 ### Account Pool, Capability Planning & Native Reuse Consistency

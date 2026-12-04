@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
 import {CursorTransport} from '../../src/transport.js';
 import {ProviderError} from '../../src/provider.js';
+import {wrapMockSdk} from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const timeoutMs=180;
 const user=text=>({role:'user',content:[{type:'text',text}]});
@@ -357,10 +358,11 @@ test('HTTP 200 response headers pause the retry window timer while still boundin
 test('mid-turn model or tool configuration changes rebuild smoothly from saved history without replaying tools',async()=>{
   const seen={creates:0,tools:0,disposes:0,models:[],prompts:[]};
   const paths=[];
-  const sdk={JsonlLocalAgentStore:class{},Agent:{create:async options=>{
+  const sdk=wrapMockSdk({Agent:{create:async options=>{
     const index=++seen.creates;
     seen.models.push(options.model.id);
     return {
+      agentId:'agent-rebuild-'+index,
       send:async prompt=>({
         stream:async function*(){
           seen.prompts.push(typeof prompt==='string'?prompt:prompt.text);
@@ -374,7 +376,7 @@ test('mid-turn model or tool configuration changes rebuild smoothly from saved h
       }),
       async [Symbol.asyncDispose](){seen.disposes++;},
     };
-  }}};
+  }}});
   const transport=new CursorTransport({
     loadSDK:async()=>sdk,timeoutMs:5000,
     onPath:(_id,label)=>paths.push(label),

@@ -4,6 +4,7 @@ import {NativeBridge} from '../../src/native.js';
 import {buildCursorPrompt,compactRuntimeContext,latestRuntimeContext} from '../../src/request-context.js';
 import {defineAdapter} from '../../src/adapter.js';
 import {CursorTransport} from '../../src/transport.js';
+import {wrapMockSdk} from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const user=text=>({role:'user',content:[{type:'text',text}]});
 const snapshot=(kind,text)=>({...user(text),source:{kind,form:'snapshot'}});
@@ -58,13 +59,14 @@ test('a failed result match cannot consume a pending environment update',async()
 
 function sdkFixture(){
  const capture={creates:0,sends:[],calls:0};
- capture.sdk={JsonlLocalAgentStore:class{},Agent:{create:async options=>{capture.creates++;capture.options=options;return {
+ capture.sdk=wrapMockSdk({Agent:{create:async options=>{capture.creates++;capture.options=options;return {
+  agentId:'agent-rc-'+capture.creates,
   send:async prompt=>{capture.sends.push(prompt);return {supports:()=>false,status:'running',async *stream(){
     yield {type:'status',status:'RUNNING'};
     yield {type:'thinking',text:'working'};
     yield {type:'assistant',message:{content:[{type:'text',text:'answer '+capture.sends.length}]}};
   },wait:async()=>({status:'finished'})};},[Symbol.asyncDispose]:async()=>{},
- };}}};return capture;
+ };}}});return capture;
 }
 
 test('new user input reuses a compatible SDK conversation even when a time snapshot changes',async()=>{

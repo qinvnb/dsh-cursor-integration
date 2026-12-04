@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { bounded, ProviderError, summarizeUsage } from './provider.js';
 import { NativeBridge, agentSessionIdentity, bridgeIdentity, sessionConfigIdentity, stableHistory } from './native.js';
 import { newDirectory, publish, finishTurn, beginTurn, releaseCompleted, removeDirectory, retireSessionCheckpoints } from './checkpoints.js';
+import { CHECKPOINT_STORE_VERSION, verifyCommittedCheckpoint, verifyResumeCheckpoint } from './checkpoint-store.js';
 import { sdkOutputReader } from './tool-output.js';
 import {
   buildCursorPrompt,
@@ -78,24 +80,24 @@ export class RuntimeSession {
     this.stepSdkSummaryFallbackCount = 0;
     this.sdkSummarized = Boolean(saved?.metadata?.sdkSummarized);
     this.sdkSummaryActive = false;
-    this.sawSummaryViaDelta = false;
     this.parallelBatches = 0;
     this.maxBatchSize = 0;
     this.pendingSendOverrides = undefined;
     this.activeDiagnostics = undefined;
+    this.lastDiagnostics = undefined;
+    this.store = undefined;
+    this.verifiedCheckpoint = undefined;
+    this.lastTurnPromptText = undefined;
+    this.lastTurnRunId = undefined;
+    this.lastTurnRequestId = undefined;
+    this.lastTurnHadSdkSummary = false;
     this.activeRun = undefined;
     this.activeStream = undefined;
-    this.runCancelled = false;
     this.handoffTimer = undefined;
     this.controller.signal.addEventListener('abort', () => {
       this.bridge.close();
       try { Promise.resolve(this.activeStream?.return?.()).catch(() => {}); } catch {}
-      try {
-        if (!this.runCancelled && this.activeRun?.supports?.('cancel') && this.activeRun.status === 'running') {
-          this.runCancelled = true;
-          Promise.resolve(this.activeRun.cancel()).catch(() => {});
-        }
-      } catch {}
+      this.cancelRun(this.activeRun);
     }, { once: true });
     this.done = Promise.resolve();
   }
@@ -302,15 +304,6 @@ export class RuntimeSession {
       this.activity();
       return;
     }
-    if (update.type === 'summary-started') {
-      this.sawSummaryViaDelta = true;
-      this.handleSdkSummary('running', false, diagnostics);
-      return;
-    }
-    if (update.type === 'summary-completed') {
-      this.sawSummaryViaDelta = true;
-      this.handleSdkSummary(update.failed ? 'error' : 'completed', Boolean(update.fallback), diagnostics);
-    }
   }
   handleSdkSummary(status, fallback, diagnostics) {
     if (status === 'running') {
@@ -322,12 +315,7 @@ export class RuntimeSession {
       this.activity();
       return;
     }
-    if (!this.sdkSummaryActive && status !== 'error') {
-      // Allow standalone completed/error notices even if running event was skipped, without double counting.
-      this.sdkSummaryActive = false;
-    } else {
-      this.sdkSummaryActive = false;
-    }
+    this.sdkSummaryActive = false;
     if (status === 'completed') {
       this.sdkSummarized = true;
       this.sdkSummaryCount++;
@@ -345,15 +333,19 @@ export class RuntimeSession {
     this.activity();
   }
   async allocate() {
-    if (this.transport.checkpointRoot && this.sessionId && !this.request.purpose) {
-      try {
-        this.directory = await newDirectory(this.transport.checkpointRoot, this.sessionId);
-        this.persistent = true;
-        return;
-      } catch {}
-    }
-    this.directory = await mkdtemp(join(tmpdir(), 'dsh-integration-'));
-    this.persistent = false;
+    this.allocating = (async () => {
+      if (this.transport.checkpointRoot) {
+        const persistent = Boolean(this.sessionId && !this.request.purpose);
+        try {
+          this.directory = await newDirectory(this.transport.checkpointRoot, persistent ? this.sessionId : randomUUID());
+          this.persistent = persistent;
+          return;
+        } catch {}
+      }
+      this.directory = await mkdtemp(join(tmpdir(), 'dsh-integration-'));
+      this.persistent = false;
+    })();
+    await this.allocating;
   }
   sdkOptions(sdk, diagnostics) {
     const r = this.request;
@@ -372,9 +364,38 @@ export class RuntimeSession {
         enableAgentRetries: Boolean(this.transport.enableAgentRetries ||
           (this.transport.networkRoute === 'proxy' && r.purpose === 'compaction')),
         onConnectionStateChange: state => this.onConnectionStateChange(state, diagnostics),
-        store: new sdk.JsonlLocalAgentStore(join(this.directory, 'state')),
+        store: this.store,
       },
     };
+  }
+  async openStoreFor(directory, sdk) {
+    const work = Promise.resolve().then(() => {
+      this.assertCurrentRequest();
+      return this.transport.openStore(directory, { sdk });
+    });
+    this.openingStore = work;
+    void work.catch(() => {});
+    const store = await bounded(() => work, this.options());
+    if (this.disposing || this.controller.signal.aborted) throw new ProviderError('ABORTED', 'Request cancelled');
+    this.store = store;
+    this.openingStore = undefined;
+  }
+  async verifyCheckpoint(agentId, proof, signal = this.controller.signal) {
+    const store = this.store;
+    return bounded(() => {
+      this.verifying = verifyResumeCheckpoint(store, agentId, proof);
+      return this.verifying;
+    }, { ...this.options(), signal });
+  }
+  async closeResource(close, timeoutCode, onDeferred, deadline) {
+    const completion = Promise.resolve().then(close).then(() => true, () => false);
+    const closed = deadline
+      ? await Promise.race([completion, deadline])
+      : await bounded(() => completion, { timeoutMs: this.transport.disposeTimeoutMs }).catch(() => false);
+    if (closed) return { completion };
+    try { this.transport.onCleanupDeferred(timeoutCode); } catch {}
+    try { void Promise.resolve(onDeferred?.()).catch(() => {}); } catch {}
+    return { completion };
   }
   incremental(messages, stable = false) {
     const suffix = stable ? stableHistory(messages) : messages;
@@ -401,53 +422,43 @@ export class RuntimeSession {
     });
     return suffixImages.length ? { text, images: suffixImages } : text;
   }
-  async disposeSdkAgent(agent, { directory, timeoutMs = this.transport.disposeTimeoutMs ?? 5000 } = {}) {
-    if (!agent) return;
-    let disposedCleanly = false;
+  cancelRun(run, late = false) {
     try {
-      await bounded(() => agent[Symbol.asyncDispose](), { timeoutMs });
-      disposedCleanly = true;
+      if (this.cancellingRun || !run?.supports?.('cancel') || (!late && run.status !== 'running')) return;
+      this.cancellingRun = Promise.resolve().then(() => run.cancel()).catch(() => {});
+      this.drainingRun = this.cancellingRun.then(() => this.waitingRun ?? run.wait()).catch(() => {});
     } catch {}
-    if (!disposedCleanly) {
-      // @cursor/sdk@1.5.3 Agent.close() releases executorLease + agentStore immediately
-      // without waiting on pending async attributions that may have hung asyncDispose().
-      try { agent.close?.(); } catch {}
-      this.transport.onCleanupDeferred?.('AGENT_DISPOSE_TIMEOUT');
-    }
-    if (directory) {
-      await removeDirectory(directory, this.transport.onCleanupDeferred);
-    }
   }
-  async boundedAgentAcquire(operation, { directory } = {}) {
-    let lateWork;
-    let settled = false;
-    let lateCleanupPromise;
-    const runLate = agent => {
-      if (!lateCleanupPromise) {
-        lateCleanupPromise = this.disposeSdkAgent(agent, { directory });
-        this.transport.trackRetirement?.(lateCleanupPromise);
-      }
-      return lateCleanupPromise;
-    };
+  async retireResources({ directory, agent, store, publishCompleted, cancellingRun, drainingRun, deadline }) {
+    const agentClose = agent && await this.closeResource(
+      () => typeof agent[Symbol.asyncDispose] === 'function' ? agent[Symbol.asyncDispose]() : agent.close?.(),
+      'AGENT_DISPOSE_TIMEOUT',
+      () => agent.close?.(),
+      deadline,
+    );
+    if (cancellingRun) await Promise.race([cancellingRun, deadline]);
+    const storeClose = store && await this.closeResource(() => store.dispose(), 'STORE_DISPOSE_TIMEOUT', undefined, deadline);
+    // A timeout starts the fallback, while the generation stays owned until
+    // the underlying operations have settled.
+    const [agentClosed, storeClosed] = await Promise.all([agentClose?.completion, storeClose?.completion, drainingRun]);
+    if (!directory || agentClosed === false || storeClosed === false || await publishCompleted?.()) return;
+    await removeDirectory(directory, this.transport.onCleanupDeferred);
+  }
+  async boundedAgentAcquire(operation) {
+    const work = Promise.resolve().then(() => {
+      this.assertCurrentRequest();
+      return operation();
+    });
+    this.acquiringAgent = work;
+    void work.catch(() => {});
     try {
-      const agent = await bounded(() => {
-        this.assertCurrentRequest();
-        lateWork = Promise.resolve(operation());
-        return lateWork;
-      }, {
-        ...this.options(),
-        lateCleanup: runLate,
-      });
-      settled = true;
-      return agent;
+      const agent = await bounded(() => work, this.options());
+      if (this.disposing || this.controller.signal.aborted) throw new ProviderError('ABORTED', 'Request cancelled');
+      this.agent = agent;
+      this.acquiringAgent = undefined;
     } catch (error) {
-      if (!settled && lateWork) {
-        const tracked = lateWork.then(
-          agent => runLate(agent),
-          () => undefined,
-        );
-        this.transport.trackRetirement?.(tracked);
-      }
+      // A deadline or abort can leave a handle to close before releasing its store.
+      if (!this.disposing && !['ABORTED', 'TIMEOUT'].includes(error?.code)) this.acquiringAgent = undefined;
       throw error;
     }
   }
@@ -466,15 +477,39 @@ export class RuntimeSession {
     start = performance.now();
     if (this.saved) {
       this.path('正在恢复检查点');
+      const rejectSavedCheckpoint = async (reason, reasonCode, detail) => {
+        this.checkpoint = undefined;
+        this.verifiedCheckpoint = undefined;
+        this.reason = reason;
+        this.reasonCode = reasonCode;
+        this.recoveryMode = 'semantic_rebuild';
+        diagnostics?.degradation?.({ kind: 'semantic_rebuild_fallback', detail: detail ?? reasonCode });
+        const cleanup = this.retireResources({ directory: this.directory, store: this.store });
+        this.transport.trackRetirement(cleanup).catch(() => {});
+        this.store = undefined;
+        this.openingStore = undefined;
+        this.directory = undefined;
+        await bounded(() => cleanup, { timeoutMs: this.transport.disposeTimeoutMs, signal: this.controller.signal }).catch(() => {});
+        this.assertCurrentRequest();
+        if (this.request.requireNativeReuse) {
+          throw new ProviderError('NATIVE_REUSE_UNAVAILABLE', this.reason, [this.reasonCode]);
+        }
+        this.request.checkSemanticRebuildBudget?.(this.reasonCode);
+        await this.allocate();
+      };
       try {
-        this.agent = await this.boundedAgentAcquire(
-          () => sdk.Agent.resume(this.saved.agentId, this.sdkOptions(sdk, diagnostics)),
-          { directory: this.directory },
-        );
+        await this.openStoreFor(this.directory, sdk);
+        const resumeCheck = await this.verifyCheckpoint(this.saved.agentId, this.saved.metadata?.verified);
+        if (!resumeCheck.ok) {
+          await rejectSavedCheckpoint('检查点完整性校验未通过', 'checkpoint_unverified', `checkpoint_unverified:${resumeCheck.reason}`);
+        } else {
+          await this.boundedAgentAcquire(() => sdk.Agent.resume(this.saved.agentId, this.sdkOptions(sdk, diagnostics)));
+        }
       } catch (error) {
         if (this.controller.signal.aborted || error instanceof ProviderError) {
-          if (error instanceof ProviderError && ['ACCOUNT_ROUTE_CHANGED', 'CURSOR_RATE_LIMITED', 'MISSING_CREDENTIAL'].includes(error.code)) throw error;
+          if (error instanceof ProviderError && ['ACCOUNT_ROUTE_CHANGED', 'CURSOR_RATE_LIMITED', 'MISSING_CREDENTIAL', 'NATIVE_REUSE_UNAVAILABLE'].includes(error.code)) throw error;
           this.checkpoint = undefined;
+          this.verifiedCheckpoint = undefined;
           throw error;
         }
         const facts = sdkCreateDiagnostic(error);
@@ -492,21 +527,11 @@ export class RuntimeSession {
           const resumeCode = classified.code === 'CURSOR_RATE_LIMITED' ? 'CURSOR_RATE_LIMITED' : 'CURSOR_RESUME_FAILED';
           throw new ProviderError(resumeCode, 'Cursor Agent.resume failed (' + facts.join(', ') + ')', classified.facts, classified.code, classified.meta);
         }
-        this.checkpoint = undefined;
-        this.reason = 'SDK 无法恢复原检查点';
-        this.reasonCode = 'sdk_resume_failed';
-        this.recoveryMode = 'semantic_rebuild';
-        diagnostics?.degradation?.({ kind: 'semantic_rebuild_fallback', detail: 'sdk_resume_failed' });
-        await removeDirectory(this.directory, this.transport.onCleanupDeferred);
-        this.directory = undefined;
-        if (this.request.requireNativeReuse) {
-          throw new ProviderError('NATIVE_REUSE_UNAVAILABLE', this.reason, [this.reasonCode]);
-        }
-        this.request.checkSemanticRebuildBudget?.(this.reasonCode);
-        await this.allocate();
+        await rejectSavedCheckpoint('SDK 无法恢复原检查点', 'sdk_resume_failed', 'sdk_resume_failed');
       }
       if (this.agent) {
         this.checkpoint = undefined;
+        this.verifiedCheckpoint = this.saved.metadata?.verified;
         this.recoveryMode = 'native_checkpoint_resume';
         this.lastSentModel = structuredClone(this.request.model);
         this.lastSentToolsFingerprint = JSON.stringify(this.request.tools ?? []);
@@ -526,17 +551,14 @@ export class RuntimeSession {
     if (this.agent) return;
     this.assertCurrentRequest();
     const rebuilding = Boolean(this.sessionId && !this.request.purpose && (
-      ['history_rewritten', 'identity_changed', 'execution_boundary_changed', 'sdk_resume_failed', 'unresolved_image_input'].includes(this.reasonCode) ||
+      ['history_rewritten', 'identity_changed', 'execution_boundary_changed', 'sdk_resume_failed', 'checkpoint_unverified', 'checkpoint_store_incompatible', 'idle_checkpoint_unverified', 'unresolved_image_input'].includes(this.reasonCode) ||
       this.request.messages.some(m => ['assistant', 'tool'].includes(m.role))
     ));
     this.recoveryMode = rebuilding ? 'semantic_rebuild' : 'fresh';
     this.path(rebuilding ? '正在重建 · ' + this.reason : '正在新建会话');
-    const directory = this.directory;
+    await this.openStoreFor(this.directory, sdk);
     try {
-      this.agent = await this.boundedAgentAcquire(
-        () => sdk.Agent.create(this.sdkOptions(sdk, diagnostics)),
-        { directory },
-      );
+      await this.boundedAgentAcquire(() => sdk.Agent.create(this.sdkOptions(sdk, diagnostics)));
     } catch (error) {
       if (error instanceof ProviderError || this.controller.signal.aborted) throw error;
       const facts = sdkCreateDiagnostic(error);
@@ -582,6 +604,12 @@ export class RuntimeSession {
     clearTimeout(this.handoffTimer);
     this.handoffTimer = undefined;
     if (epoch !== undefined) this.epoch = epoch;
+    const idleCheck = await this.verifyCheckpoint(this.agent?.agentId, this.verifiedCheckpoint, request.signal);
+    if (!idleCheck.ok) {
+      this.checkpoint = undefined;
+      this.verifiedCheckpoint = undefined;
+      throw new ProviderError('NATIVE_REUSE_UNAVAILABLE', 'Idle checkpoint failed verification', ['idle_checkpoint_unverified', idleCheck.reason]);
+    }
     if (this.marker) {
       try {
         await beginTurn(this.directory, this.marker);
@@ -589,6 +617,7 @@ export class RuntimeSession {
       } catch (error) {
         this.marker = undefined;
         this.checkpoint = undefined;
+        this.verifiedCheckpoint = undefined;
         if (error?.code === 'ENOENT') {
           throw new ProviderError('NATIVE_REUSE_UNAVAILABLE', 'Idle checkpoint marker missing', ['idle_marker_missing']);
         }
@@ -643,7 +672,6 @@ export class RuntimeSession {
     this.sdkSummaryCount = 0;
     this.sdkSummaryFallbackCount = 0;
     this.sdkSummaryActive = false;
-    this.sawSummaryViaDelta = false;
     this.parallelBatches = 0;
     this.maxBatchSize = 0;
     this.beginStep();
@@ -679,6 +707,14 @@ export class RuntimeSession {
   }
   async produce(diagnostics) {
     this.activeDiagnostics = diagnostics;
+    this.lastDiagnostics = diagnostics;
+    this.lastTurnPromptText = undefined;
+    this.lastTurnRunId = undefined;
+    this.lastTurnRequestId = undefined;
+    this.lastTurnHadSdkSummary = false;
+    this.lastTurnResultText = undefined;
+    this.lastTurnStreamText = undefined;
+    let finalSdkText = '';
     const start = performance.now(), counts = {}, timings = {};
     let run, stream, reported = false, phase = 'connect', result, wasExistingAgent = false, emittedVisibleContent = false;
     const timing = (stage, since) => {
@@ -716,23 +752,22 @@ export class RuntimeSession {
       }
       this.bridge.rememberRuntimeContext(this.request.messages);
       const prompt = this.prompt ?? (typeof this.request.prompt === 'function' ? this.request.prompt() : this.request.prompt);
+      this.lastTurnPromptText = typeof prompt === 'string' ? prompt : (typeof prompt?.text === 'string' ? prompt.text : '');
       const sendOptions = this.buildSendOptions(diagnostics);
       let stage = performance.now();
       phase = 'send';
-      run = await bounded(() => {
+      this.waitingRun = undefined;
+      this.sending = Promise.resolve().then(() => {
         this.assertCurrentRequest();
         return this.agent.send(prompt, sendOptions);
-      }, {
-        ...this.options(),
-        lateCleanup: late => {
-          if (!late?.supports?.('cancel')) return;
-          const cleanup = bounded(() => late.cancel(), { timeoutMs: 2500 }).catch(() => {});
-          this.transport.trackRetirement?.(cleanup);
-          return cleanup;
-        },
       });
+      void this.sending.catch(() => {});
+      run = await bounded(() => this.sending, this.options());
+      if (this.disposing || this.controller.signal.aborted) throw new ProviderError('ABORTED', 'Request cancelled');
       this.activeRun = run;
-      this.runCancelled = false;
+      this.sending = undefined;
+      this.lastTurnRunId = run?.id ?? null;
+      this.lastTurnRequestId = run?.requestId ?? null;
       timing('sdkSendMs', stage);
       phase = 'stream';
       this.activity();
@@ -767,10 +802,14 @@ export class RuntimeSession {
           if (!allowed) throw new ProviderError('NATIVE_TOOL_BLOCKED', 'SDK requested an unregistered native tool channel');
         }
         if (event.type === 'thinking') this.emit({ type: 'reasoning', text: event.text });
+        if (event.type === 'tool_call') finalSdkText = '';
         if (event.type === 'assistant') for (const part of event.message.content) {
-          if (part.type === 'text') this.emit({ type: 'text', text: part.text });
+          if (part.type === 'text') {
+            finalSdkText += part.text;
+            this.emit({ type: 'text', text: part.text });
+          }
         }
-        if (event.type === 'summary' && !this.sawSummaryViaDelta) {
+        if (event.type === 'summary') {
           this.handleSdkSummary(event.status, Boolean(event.fallback), diagnostics);
         }
         if (event.type === 'usage') {
@@ -779,7 +818,10 @@ export class RuntimeSession {
         }
       }
       phase = 'wait';
-      result = await bounded(() => run.wait(), this.options());
+      result = await bounded(() => {
+        this.waitingRun = Promise.resolve(run.wait());
+        return this.waitingRun;
+      }, this.options());
       const turnSummary = this.buildTurnSummary(counts, timings, start, result.status);
       this.emit({ type: 'diagnostic', summary: turnSummary });
       if (!reported && result.usage) {
@@ -787,6 +829,11 @@ export class RuntimeSession {
         this.reportUsage(result.usage);
       }
       if (result.status !== 'finished') throw describeRunFailure(result.error, result.status);
+      this.lastTurnRunId ??= result.id ?? null;
+      this.lastTurnRequestId ??= result.requestId ?? null;
+      this.lastTurnHadSdkSummary = this.sdkSummaryCount > 0;
+      this.lastTurnResultText = result.result;
+      this.lastTurnStreamText = finalSdkText;
       this.completed = true;
       diagnostics?.result('finished', phase, run, result, undefined, undefined, {
         sdkPromptTokens: this.lastModelCallContext?.promptTokens,
@@ -807,13 +854,14 @@ export class RuntimeSession {
         this.modelCallCount === 0 &&
         this.bridge.stats.dispatched === 0 &&
         (counts.tool_call ?? 0) === 0;
-      const nativeAgentMissing = (wasExistingAgent || this.recoveryMode === 'native_checkpoint_resume') &&
+      const lostNativeState = (wasExistingAgent || this.recoveryMode === 'native_checkpoint_resume') &&
         (phase === 'send' || phase === 'stream' || result?.status === 'error') &&
         zeroSideEffects &&
         !this.controller.signal.aborted &&
-        (isAgentNotFound(error) || isAgentNotFound(result?.error));
-      const failure = nativeAgentMissing
-        ? new ProviderError('NATIVE_REUSE_UNAVAILABLE', 'Native SDK agent is no longer available', ['sdk_agent_not_found'])
+        (this.store?.integrityFailure || isAgentNotFound(error) || isAgentNotFound(result?.error));
+      const failure = lostNativeState
+        ? new ProviderError('NATIVE_REUSE_UNAVAILABLE', 'Native SDK state is no longer available',
+          [this.store?.integrityFailure ? 'checkpoint_blob_corrupt' : 'sdk_agent_not_found'])
         : this.retryBudgetExceeded
           ? new ProviderError('CURSOR_RETRY_EXHAUSTED', 'Cursor auto-reconnect stopped after reaching the retry budget without progress.', ['retry_budget_exceeded'])
           : this.timedOut ? new ProviderError('TIMEOUT', 'Cursor call timed out') :
@@ -845,12 +893,7 @@ export class RuntimeSession {
         this.recoveryTimer.unref?.();
       }
       if (!this.completed) {
-        try {
-          if (!this.runCancelled && run?.supports?.('cancel') && run.status === 'running') {
-            this.runCancelled = true;
-            await bounded(() => run.cancel(), { timeoutMs: 5000 });
-          }
-        } catch {}
+        this.cancelRun(run);
         await this.dispose();
       }
       this.emit({ type: 'done' });
@@ -879,11 +922,42 @@ export class RuntimeSession {
       },
     };
   }
-  async seal(committed, fingerprint) {
+  async seal(committed, fingerprint, { assistantText = '' } = {}) {
+    if (!this.agent?.agentId || !this.store || !this.isCurrentEpoch()) {
+      this.checkpoint = undefined;
+      this.verifiedCheckpoint = undefined;
+      return { verified: false, reason: 'session_not_sealable' };
+    }
+    const check = await verifyCommittedCheckpoint(this.store, {
+      agentId: this.agent.agentId,
+      runId: this.lastTurnRunId,
+      requestId: this.lastTurnRequestId,
+      previous: this.verifiedCheckpoint ?? null,
+      expectedPromptText: this.lastTurnPromptText,
+      expectedAssistantText: this.lastTurnStreamText === this.lastTurnResultText ? this.lastTurnStreamText : assistantText,
+      expectedHadTools: this.bridge.stats.dispatched > 0,
+      sdkSummarized: this.lastTurnHadSdkSummary,
+    });
+    if (this.disposing || this.controller.signal.aborted || !this.isCurrentEpoch()) {
+      return { verified: false, reason: 'session_not_sealable' };
+    }
+    if (!check.ok) {
+      this.checkpoint = undefined;
+      this.verifiedCheckpoint = undefined;
+      this.lastDiagnostics?.degradation?.({
+        kind: 'checkpoint_verification_failed',
+        detail: check.detail ? `${check.reason}:${check.detail}` : check.reason,
+      });
+      this.path('检查点未通过一致性校验，下轮将按历史重建');
+      return { verified: false, reason: check.reason, detail: check.detail };
+    }
     this.committedLength = committed.length;
     this.committed = fingerprint;
-    if (!this.persistent || !this.agent?.agentId || !this.isCurrentEpoch()) return;
+    this.verifiedCheckpoint = check.proof;
+    if (!this.persistent) return { verified: true, proof: check.proof };
     this.checkpoint = {
+      storeVersion: CHECKPOINT_STORE_VERSION,
+      verified: check.proof,
       agentId: this.agent.agentId,
       identity: this.identity,
       configIdentity: this.configIdentity,
@@ -897,40 +971,45 @@ export class RuntimeSession {
       committed: fingerprint,
       ...(this.sdkSummarized ? { sdkSummarized: true } : {}),
     };
-    this.sealing = finishTurn(this.directory, this.checkpoint).then(marker => { this.marker = marker; }).catch(() => {});
-    await this.sealing;
+    this.marker = await finishTurn(this.directory, this.checkpoint).catch(() => undefined);
+    return { verified: true, proof: check.proof };
   }
   async dispose() {
     if (this.disposing) return this.disposing;
-    this.disposing = (async () => {
+    const expired = Promise.withResolvers();
+    const retirement = (async () => {
       clearTimeout(this.watchdog); clearTimeout(this.idleTimer); clearTimeout(this.recoveryTimer); clearTimeout(this.handoffTimer);
       this.handoffTimer = undefined;
       this.resetRetryBudget();
       this.bridge.close();
       try { Promise.resolve(this.activeStream?.return?.()).catch(() => {}); } catch {}
-      try {
-        if (!this.runCancelled && this.activeRun?.supports?.('cancel') && this.activeRun.status === 'running') {
-          this.runCancelled = true;
-          await bounded(() => this.activeRun.cancel(), { timeoutMs: 2500 });
-        }
-      } catch {}
-      if (this.agent) {
-        await this.disposeSdkAgent(this.agent);
-      }
-      await this.sealing;
-      let retained = false;
-      if (this.directory && this.checkpoint && !this.superseded) {
-        if (this.marker) {
-          retained = true;
-          await releaseCompleted(this.directory, this.marker).catch(() => {});
-        } else {
-          try { await publish(this.directory, this.checkpoint); retained = true; } catch {}
-        }
-      }
-      if (this.directory && !retained) await removeDirectory(this.directory, this.transport.onCleanupDeferred);
+      this.cancelRun(this.activeRun);
+      await this.allocating?.catch(() => {});
+      await this.verifying?.catch(() => {});
+      await this.sealing?.catch(() => {});
+      const agent = this.agent ?? await this.acquiringAgent?.catch(() => {});
+      const store = this.store ?? await this.openingStore?.catch(() => {});
+      this.cancelRun(await this.sending?.catch(() => {}), true);
+      await this.retireResources({
+        directory: this.directory, agent, store, deadline: expired.promise,
+        cancellingRun: this.cancellingRun, drainingRun: this.drainingRun,
+        publishCompleted: async () => {
+          if (!this.checkpoint || this.superseded) return false;
+          try {
+            if (this.marker) await releaseCompleted(this.directory, this.marker);
+            else await publish(this.directory, this.checkpoint);
+            return true;
+          } catch { return false; }
+        },
+      });
+    })();
+    this.transport.trackRetirement(retirement).catch(() => {});
+    this.disposing = bounded(() => retirement, { timeoutMs: this.transport.disposeTimeoutMs }).catch(() => {
+      expired.resolve(false);
+    }).finally(() => {
       this.closed = true;
       this.transport.retire(this);
-    })();
+    });
     return this.disposing;
   }
 }

@@ -13,6 +13,7 @@ import { installCursorContextMeter } from '../../src/context.js';
 import { agentSessionIdentity, historyIdentity, sessionConfigIdentity, stableHistory } from '../../src/native.js';
 import { createPool } from '../../src/pool.js';
 import { CursorTransport } from '../../src/transport.js';
+import { wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
 const assistant = (text, replayState) => ({
@@ -282,8 +283,7 @@ test('Adv-08.4: post-SDK-summary native reuse preserves calibration boundary par
   // Part A: SDK auto-summarized in Turn 1 -> Turn 2 is native_reuse on same agent (sdkSummaries=0 in Turn 2!)
   // Turn 2 must carry sdkSummarized=true and MUST NOT write mismatched dshEstimatedTokens!
   let sendNum = 0;
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Cursor: { models: { list: async () => [{ id: 'claude', displayName: 'Claude', parameters: [], variants: [] }] } },
     Agent: {
       create: async () => ({
@@ -293,8 +293,8 @@ test('Adv-08.4: post-SDK-summary native reuse preserves calibration boundary par
           return {
             async *stream() {
               if (sendNum === 1) {
-                await sendOpts.onDelta?.({ update: { type: 'summary-started' } });
-                await sendOpts.onDelta?.({ update: { type: 'summary-completed', failed: false } });
+                yield { type: 'summary', status: 'running' };
+                yield { type: 'summary', status: 'completed' };
                 await sendOpts.onDelta?.({ update: { type: 'model-call-completed', modelCallId: 'mc-1', usage: { inputTokens: 30000, outputTokens: 200 } } });
               } else {
                 await sendOpts.onDelta?.({ update: { type: 'model-call-completed', modelCallId: 'mc-2', usage: { inputTokens: 32000, outputTokens: 200 } } });
@@ -307,7 +307,7 @@ test('Adv-08.4: post-SDK-summary native reuse preserves calibration boundary par
         [Symbol.asyncDispose]: async () => {},
       }),
     },
-  };
+  });
   const tr = new CursorTransport({ loadSDK: async () => sdk });
   t.after(() => tr.close());
   const adapter = new (defineAdapter({
@@ -445,6 +445,7 @@ test('Adv-08.6: cross-channel shared Session Epoch prevents stale proxy writebac
   const sharedEpochs = new Map();
   const paths = new Map();
   let releaseOldProxy;
+  let proxyStarted = Promise.withResolvers();
   let proxyStreamReturned = 0;
   let proxyAgentClosed = 0;
 
@@ -459,7 +460,7 @@ test('Adv-08.6: cross-channel shared Session Epoch prevents stale proxy writebac
             stream() {
               return {
                 async next() {
-                  await new Promise(r => { releaseOldProxy = r; });
+                  await new Promise(r => { releaseOldProxy = r; proxyStarted.resolve(); });
                   return { done: true, value: undefined };
                 },
                 async return() {
@@ -476,8 +477,7 @@ test('Adv-08.6: cross-channel shared Session Epoch prevents stale proxy writebac
       }),
     },
   };
-  const fastDirectSdk = {
-    JsonlLocalAgentStore: class {},
+  const fastDirectSdk = wrapMockSdk({
     Cursor: { models: { list: async () => [{ id: 'claude', displayName: 'Claude', parameters: [], variants: [] }] } },
     Agent: {
       create: async () => ({
@@ -491,7 +491,7 @@ test('Adv-08.6: cross-channel shared Session Epoch prevents stale proxy writebac
         [Symbol.asyncDispose]: async () => {},
       }),
     },
-  };
+  });
 
   const proxyTr = new CursorTransport({
     sessionEpochs: sharedEpochs,
@@ -520,7 +520,7 @@ test('Adv-08.6: cross-channel shared Session Epoch prevents stale proxy writebac
       })) {}
     } catch {}
   })();
-  await delay(30);
+  await raceTimeout(proxyStarted.promise, 5000, 'Proxy stream did not start');
 
   // Turn 2 starts on direct -> advances shared epoch -> aborts old proxy run -> writes direct idle!
   const directEpoch = directTr.advanceSessionEpoch('sess-xepoch');
@@ -540,6 +540,7 @@ test('Adv-08.6: cross-channel shared Session Epoch prevents stale proxy writebac
   assert.equal(paths.get('sess-xepoch'), '本轮新建会话', 'Stale proxy run must NOT overwrite newer direct path');
 
   // Part B: Hung asyncDispose triggers SDK agent.close() fallback and transport.close() completes cleanly!
+  proxyStarted = Promise.withResolvers();
   const hungDisposeTr = new CursorTransport({ loadSDK: async () => slowProxySdk, timeoutMs: 60000 });
   const hungTask = (async () => {
     try {
@@ -549,7 +550,7 @@ test('Adv-08.6: cross-channel shared Session Epoch prevents stale proxy writebac
       })) {}
     } catch {}
   })();
-  await delay(30);
+  await raceTimeout(proxyStarted.promise, 5000, 'Hung-dispose stream did not start');
   proxyAgentClosed = 0;
   await raceTimeout(hungDisposeTr.close(), 7000, 'transport.close() deadlocked on hung asyncDispose');
   releaseOldProxy?.();

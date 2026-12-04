@@ -9,6 +9,7 @@ import { newDirectory, publish } from '../../src/checkpoints.js';
 import { extractSurfaceMessages, installCursorContextMeter } from '../../src/context.js';
 import { agentSessionIdentity, historyIdentity, sessionConfigIdentity, stableHistory } from '../../src/native.js';
 import { CursorTransport } from '../../src/transport.js';
+import { makeVerifiedCheckpointMeta, seedPublishedCheckpoint, wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
 const assistant = (text, replayState) => ({
@@ -30,7 +31,7 @@ test('Adv-02.1: TOCTOU checkpoint resume miss reroutes to best account, resets c
     sessionId: 'sess-toctou',
   });
   const cpDir = await newDirectory(root, 'sess-toctou');
-  await publish(cpDir, {
+  await seedPublishedCheckpoint(cpDir, {
     agentId: 'agent-corrupt',
     accountRef: 'acct-a',
     configIdentity: cfgId,
@@ -52,8 +53,7 @@ test('Adv-02.1: TOCTOU checkpoint resume miss reroutes to best account, resets c
   const createdKeys = [];
   let failAcctBWith = 'context_too_long'; // or 'rate_limit'
 
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Cursor: { models: { list: async () => [{ id: 'claude', displayName: 'Claude', parameters: [], variants: [] }] } },
     Agent: {
       resume: async (_id, opts) => {
@@ -84,7 +84,7 @@ test('Adv-02.1: TOCTOU checkpoint resume miss reroutes to best account, resets c
         };
       },
     },
-  };
+  });
 
   const transport = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk });
   t.after(() => transport.close());
@@ -174,7 +174,7 @@ test('Adv-02.1: TOCTOU checkpoint resume miss reroutes to best account, resets c
   createdKeys.length = 0;
   failAcctBWith = 'rate_limit';
   const cpDir2 = await newDirectory(root, 'sess-toctou');
-  await publish(cpDir2, {
+  await seedPublishedCheckpoint(cpDir2, {
     agentId: 'agent-corrupt-2',
     accountRef: 'acct-a',
     configIdentity: cfgId,
@@ -203,6 +203,7 @@ test('Adv-02.1: TOCTOU checkpoint resume miss reroutes to best account, resets c
   assert.deepEqual(resumedKeys, ['key-acct-a']);
   assert.deepEqual(createdKeys, ['key-acct-b', 'key-acct-c']);
   assert.equal(finB.replayState.response.accountRef, 'acct-c');
+  await transport.close();
 });
 
 test('Adv-02.2: idle agent activate() fails when disk marker deleted (both requireNativeReuse=true and single-account fallback)', async t => {
@@ -210,8 +211,7 @@ test('Adv-02.2: idle agent activate() fails when disk marker deleted (both requi
   t.after(() => rm(root, { recursive: true, force: true }));
 
   let creates = 0;
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Cursor: { models: { list: async () => [{ id: 'claude', displayName: 'Claude', parameters: [], variants: [] }] } },
     Agent: {
       create: async opts => {
@@ -228,7 +228,7 @@ test('Adv-02.2: idle agent activate() fails when disk marker deleted (both requi
         };
       },
     },
-  };
+  });
 
   // Sub-case A: requireNativeReuse=true (bound acct-a, best acct-b), idle marker deleted on disk
   const trA = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk });
@@ -299,6 +299,8 @@ test('Adv-02.2: idle agent activate() fails when disk marker deleted (both requi
     'stop',
     `Expected fallback to semantic_rebuild on ENOENT beginTurn, got failure: ${JSON.stringify(finB2.reason)}`,
   );
+  await trA.close();
+  await trB.close();
 });
 
 test('Adv-02.3: live idle agent send() fails non-transiently (AgentNotFoundError) when requireNativeReuse=true', async t => {
@@ -307,8 +309,7 @@ test('Adv-02.3: live idle agent send() fails non-transiently (AgentNotFoundError
 
   const createdOn = [];
   let sendCount = 0;
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Cursor: { models: { list: async () => [{ id: 'claude', displayName: 'Claude', parameters: [], variants: [] }] } },
     Agent: {
       create: async opts => {
@@ -329,7 +330,7 @@ test('Adv-02.3: live idle agent send() fails non-transiently (AgentNotFoundError
         };
       },
     },
-  };
+  });
 
   const transport = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk });
   t.after(() => transport.close());
@@ -359,6 +360,7 @@ test('Adv-02.3: live idle agent send() fails non-transiently (AgentNotFoundError
   const fin2 = r2.at(-1);
   assert.equal(fin2.reason.kind, 'stop', `Expected TOCTOU reroute to acct-b when live idle send() fails, got ${JSON.stringify(fin2.reason)}`);
   assert.equal(fin2.replayState.response.accountRef, 'acct-b');
+  await transport.close();
 });
 
 test('Adv-02.4: transient failure during Agent.resume preserves checkpoint and verifies Step-1 retry behavior', async t => {
@@ -368,7 +370,7 @@ test('Adv-02.4: transient failure during Agent.resume preserves checkpoint and v
   const committedMsgs = [systemMsg('Sys'), user('Hello'), assistant('Hi')];
   const cfgId = sessionConfigIdentity({ model: { id: 'claude' }, tools: [], messages: committedMsgs, sessionId: 'sess-rtrans' });
   const cpDir = await newDirectory(root, 'sess-rtrans');
-  await publish(cpDir, {
+  await seedPublishedCheckpoint(cpDir, {
     agentId: 'agent-good',
     accountRef: 'acct-a',
     configIdentity: cfgId,
@@ -379,8 +381,7 @@ test('Adv-02.4: transient failure during Agent.resume preserves checkpoint and v
   });
 
   let resumeCalls = 0;
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Cursor: { models: { list: async () => [{ id: 'claude', displayName: 'Claude', parameters: [], variants: [] }] } },
     Agent: {
       resume: async () => {
@@ -399,7 +400,7 @@ test('Adv-02.4: transient failure during Agent.resume preserves checkpoint and v
       },
       create: async () => { throw new Error('Should not create new agent when checkpoint transient failure can retry!'); },
     },
-  };
+  });
 
   const transport = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk });
   t.after(() => transport.close());
@@ -425,6 +426,7 @@ test('Adv-02.4: transient failure during Agent.resume preserves checkpoint and v
   const files = await readdir(cpDir);
   assert.ok(files.some(f => f.startsWith('ready-')) || files.some(f => f.startsWith('idle-')), 'Checkpoint must be preserved after transient resume error');
   assert.equal(ev.at(-1).reason.kind, 'stop', `Expected Step-1 transient CURSOR_RESUME_FAILED to retry once and succeed, got ${JSON.stringify(ev.at(-1).reason)}`);
+  await transport.close();
 });
 
 test('Adv-02.5: extractSurfaceMessages with TokenMeter node shape (no node.images), stream-only assistant, and empty nodes guard', async t => {
@@ -460,14 +462,14 @@ test('Adv-02.5: extractSurfaceMessages with TokenMeter node shape (no node.image
   // Verify empty/missing nodes does not falsely match a rewritten history checkpoint
   const cpDir = await newDirectory(root, 'sess-surf');
   const originalMsgs = [user('Original before compaction'), { role: 'assistant', content: [{ type: 'text', text: 'Old answer' }] }];
-  await publish(cpDir, {
+  await publish(cpDir, makeVerifiedCheckpointMeta({
     agentId: 'agent-old',
     accountRef: 'acct-a',
     configIdentity: sessionConfigIdentity({ model: { id: 'claude' }, tools: [], messages: originalMsgs, sessionId: 'sess-surf' }),
     baseModelId: 'claude',
     committedLength: stableHistory(originalMsgs).length,
     committed: historyIdentity(stableHistory(originalMsgs)),
-  });
+  }));
 
   const tr = new CursorTransport({ checkpointRoot: root, loadSDK: async () => ({}) });
   t.after(() => tr.close());

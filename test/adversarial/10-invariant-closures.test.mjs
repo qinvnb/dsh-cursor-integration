@@ -12,6 +12,7 @@ import { installCursorContextMeter } from '../../src/context.js';
 import { agentSessionIdentity, historyIdentity, sessionConfigIdentity, stableHistory } from '../../src/native.js';
 import { createPool } from '../../src/pool.js';
 import { CursorTransport } from '../../src/transport.js';
+import { seedPublishedCheckpoint, wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
 const assistant = (text, replayState) => ({
@@ -313,8 +314,7 @@ test('Adv-10.3: late request paused on catalog() after acquiring epoch 1 cannot 
   const catGate = deferred();
   let catalogCalls = 0;
   const sends = [];
-  const sdk = {
-    JsonlLocalAgentStore: class {},
+  const sdk = wrapMockSdk({
     Cursor: {
       models: {
         list: async ({ apiKey }) => {
@@ -337,7 +337,7 @@ test('Adv-10.3: late request paused on catalog() after acquiring epoch 1 cannot 
         [Symbol.asyncDispose]: async () => {},
       }),
     },
-  };
+  });
 
   const tr = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdk });
   t.after(() => tr.close());
@@ -378,6 +378,7 @@ test('Adv-10.3: late request paused on catalog() after acquiring epoch 1 cannot 
   assert.equal(tr.idle.get('sess-race-cat'), idleAfterT2, 'Superseded epoch 1 must NOT evict epoch 2 idle agent');
   assert.equal(sends.length, 1, 'Superseded epoch 1 must NOT invoke SDK agent.send()');
   assert.equal(sends[0].apiKey, 'key-fast');
+  await tr.close();
 });
 
 test('Adv-10.4: pool route/failover re-validate manual choose and deleted account after resolve() AND invalidate expired-period cold usage cache', async t => {
@@ -536,6 +537,7 @@ test('Adv-10.5: mixed-version log (legacy sample before modern sample) calibrate
 test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallback AND stream error after tool dispatch never retries/duplicates', async t => {
   // Part A: Late Agent.create resolves after request cancel + transport.close() with hung asyncDispose()
   const createGate = deferred();
+  const createStarted = deferred();
   let asyncDisposeCalls = 0;
   let closeCalls = 0;
   const deferredCodes = [];
@@ -543,6 +545,7 @@ test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallba
     JsonlLocalAgentStore: class {},
     Agent: {
       create: async () => {
+        createStarted.resolve();
         await createGate.promise;
         return {
           agentId: 'late-agent',
@@ -569,7 +572,7 @@ test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallba
       })) {}
     } catch {}
   })();
-  await delay(25);
+  await createStarted.promise;
   ac.abort();
   await streamP;
   // Release late Agent.create while transport is closing/closed
@@ -587,7 +590,7 @@ test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallba
   t.after(() => rm(resumeRoot, { recursive: true, force: true }));
   const committedMsgs = [systemMsg('Sys'), user('Hi'), assistant('Ok')];
   const cpDir = await newDirectory(resumeRoot, 'sess-late-resume');
-  await publish(cpDir, {
+  await seedPublishedCheckpoint(cpDir, {
     agentId: 'saved-late',
     accountRef: 'acct-a',
     configIdentity: sessionConfigIdentity({ model: { id: 'claude' }, tools: [], messages: committedMsgs, sessionId: 'sess-late-resume' }),
@@ -597,6 +600,7 @@ test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallba
     committed: historyIdentity(stableHistory(committedMsgs)),
   });
   const resumeGate = deferred();
+  const resumeStarted = deferred();
   let resumeCloseCalls = 0;
   const trLateResume = new CursorTransport({
     checkpointRoot: resumeRoot,
@@ -605,6 +609,7 @@ test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallba
       JsonlLocalAgentStore: class {},
       Agent: {
         resume: async () => {
+          resumeStarted.resolve();
           await resumeGate.promise;
           return {
             agentId: 'saved-late',
@@ -624,7 +629,7 @@ test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallba
       })) {}
     } catch {}
   })();
-  await delay(25);
+  await resumeStarted.promise;
   acRes.abort();
   await resP;
   const closeResP = trLateResume.close();
@@ -639,8 +644,7 @@ test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallba
   t.after(() => rm(root, { recursive: true, force: true }));
   let sendCount = 0;
   let toolDispatches = 0;
-  const sdkNoDup = {
-    JsonlLocalAgentStore: class {},
+  const sdkNoDup = wrapMockSdk({
     Cursor: { models: { list: async () => [{ id: 'claude', displayName: 'Claude', parameters: [], variants: [] }] } },
     Agent: {
       create: async opts => ({
@@ -664,7 +668,7 @@ test('Adv-10.6: late Agent.create after cancel+close uses bounded close() fallba
         [Symbol.asyncDispose]: async () => {},
       }),
     },
-  };
+  });
   const trNoDup = new CursorTransport({ checkpointRoot: root, loadSDK: async () => sdkNoDup });
   t.after(() => trNoDup.close());
   let best = 'acct-a';
