@@ -221,12 +221,12 @@ test('run.wait failure after tool submission surfaces allowlisted facts without 
   } finally {await transport.close();}
 });
 
-test('retry budget guard aborts consecutive retries without progress and resets after visible progress',async()=>{
+test('retry budget guard deduplicates retries, resets only on durable progress, and stops no-progress streaming loops',async()=>{
   let triggerRetry;
   const requestDiagnostics={run(_id,_route,action,_proto,hooks){triggerRetry=hooks?.onRetry;return action();}};
   const paths=[];
   const makeSdk=(produce)=>async()=>({JsonlLocalAgentStore:class{},Agent:{create:async()=>({
-    send:async()=>({stream:produce,wait:async()=>({status:'finished'})}),
+    send:async(_p,sendOpts)=>({stream:()=>produce(sendOpts),wait:async()=>({status:'finished'})}),
     async [Symbol.asyncDispose](){},
   })}});
 
@@ -249,21 +249,82 @@ test('retry budget guard aborts consecutive retries without progress and resets 
     assert.ok(paths.includes('自动重连超时止损'));
   } finally {await tripped.close();}
 
-  const resetOnProgress=new CursorTransport({
-    loadSDK:makeSdk(async function*(){
+  // Durable progress (model-call-completed) resets consecutiveRetries while preserving monotonic attempt dedup:
+  // both onConnectionStateChange(attempt) and hooks.onRetry(attempt) firing for the same retry must count ONCE.
+  const resetOnDurableProgress=new CursorTransport({
+    loadSDK:makeSdk(async function*(sendOpts){
+      sendOpts?.local?.onConnectionStateChange?.({state:'reconnecting',attempt:1});
       triggerRetry?.(1);
+      sendOpts?.local?.onConnectionStateChange?.({state:'connected'});
+      sendOpts?.local?.onConnectionStateChange?.({state:'reconnecting',attempt:2});
       triggerRetry?.(2);
-      yield {type:'thinking',text:'making progress'};
+      sendOpts?.local?.onConnectionStateChange?.({state:'connected'});
+      sendOpts?.onDelta?.({update:{type:'model-call-completed',modelCallId:'mc-1',usage:{inputTokens:100,outputTokens:20}}});
+      sendOpts?.local?.onConnectionStateChange?.({state:'reconnecting',attempt:3});
       triggerRetry?.(3);
+      sendOpts?.local?.onConnectionStateChange?.({state:'connected'});
+      sendOpts?.local?.onConnectionStateChange?.({state:'reconnecting',attempt:4});
       triggerRetry?.(4);
+      sendOpts?.local?.onConnectionStateChange?.({state:'connected'});
       yield answer;
     }),
     requestDiagnostics,enableAgentRetries:true,maxConsecutiveSdkRetries:2,maxRetryWindowMs:5000,timeoutMs:5000,
   });
   try {
-    const events=await read(resetOnProgress,{apiKey:'fixture',sessionId:'s2',model:{id:'m'},messages:[user('work')],prompt:'work'});
+    const events=await read(resetOnDurableProgress,{apiKey:'fixture',sessionId:'s2',model:{id:'m'},messages:[user('work')],prompt:'work'});
     assert.ok(events.some(e=>e.type==='text'&&e.text==='done'));
-  } finally {await resetOnProgress.close();}
+  } finally {await resetOnDurableProgress.close();}
+
+  // Repeated streaming (thinking / tool-call-started / running tool_call) without completing a step
+  // (model-call-completed / completed tool_call / summary) trips no_progress_retry_loop on the 2nd failed attempt.
+  const loopPaths=[];
+  const noProgressLoop=new CursorTransport({
+    loadSDK:makeSdk(async function*(sendOpts){
+      yield {type:'thinking',text:'attempt 1 thinking before 290s drop'};
+      sendOpts?.onDelta?.({update:{type:'tool-call-started',callId:'c1',toolCall:{name:'write'}}});
+      yield {type:'tool_call',call_id:'c1',name:'write',status:'running'};
+      sendOpts?.local?.onConnectionStateChange?.({state:'reconnecting',attempt:1});
+      triggerRetry?.(1);
+      sendOpts?.local?.onConnectionStateChange?.({state:'connected'});
+      yield {type:'thinking',text:'attempt 2 thinking replay before 290s drop'};
+      sendOpts?.onDelta?.({update:{type:'partial-tool-call',callId:'c2',toolCall:{name:'write'}}});
+      yield {type:'tool_call',call_id:'c2',name:'write',status:'running'};
+      sendOpts?.local?.onConnectionStateChange?.({state:'reconnecting',attempt:2});
+      triggerRetry?.(2);
+      await delay(200);
+      yield answer;
+    }),
+    requestDiagnostics,enableAgentRetries:true,maxConsecutiveSdkRetries:3,maxNoProgressStreamRetries:2,maxRetryWindowMs:5000,timeoutMs:5000,
+    onPath:(_id,label)=>loopPaths.push(label),
+  });
+  try {
+    await assert.rejects(
+      read(noProgressLoop,{apiKey:'fixture',sessionId:'s2-loop',model:{id:'m'},messages:[user('work')],prompt:'work',
+        tools:[{name:'write',parameters:{}}],validate:()=>true}),
+      error=>error.code==='CURSOR_RETRY_EXHAUSTED'&&error.facts?.includes('no_progress_retry_loop'),
+    );
+    assert.ok(loopPaths.includes('连续重连无有效进展，已自动止损'));
+  } finally {await noProgressLoop.close();}
+
+  // Healthy recovery after 1 post-progress drop (no new stream output) + 1 streaming drop still succeeds on retry 2.
+  const healthyAfterMixedDrops=new CursorTransport({
+    loadSDK:makeSdk(async function*(sendOpts){
+      sendOpts?.onDelta?.({update:{type:'model-call-completed',modelCallId:'mc-0',usage:{inputTokens:100,outputTokens:10}}});
+      sendOpts?.local?.onConnectionStateChange?.({state:'reconnecting',attempt:1});
+      triggerRetry?.(1);
+      sendOpts?.local?.onConnectionStateChange?.({state:'connected'});
+      yield {type:'thinking',text:'attempt 2 thinking before drop'};
+      sendOpts?.local?.onConnectionStateChange?.({state:'reconnecting',attempt:2});
+      triggerRetry?.(2);
+      sendOpts?.local?.onConnectionStateChange?.({state:'connected'});
+      yield answer;
+    }),
+    requestDiagnostics,enableAgentRetries:true,maxConsecutiveSdkRetries:3,maxNoProgressStreamRetries:2,maxRetryWindowMs:5000,timeoutMs:5000,
+  });
+  try {
+    const events=await read(healthyAfterMixedDrops,{apiKey:'fixture',sessionId:'s2-mixed',model:{id:'m'},messages:[user('work')],prompt:'work'});
+    assert.ok(events.some(e=>e.type==='text'&&e.text==='done'));
+  } finally {await healthyAfterMixedDrops.close();}
 });
 
 test('retry budget window aborts stalled retries and protects completed tools from replay',async()=>{

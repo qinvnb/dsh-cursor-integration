@@ -126,6 +126,7 @@ export class CursorTransport {
     this.agentHttpProtocol = options.agentHttpProtocol;
     this.enableAgentRetries = options.enableAgentRetries ?? false;
     this.maxConsecutiveSdkRetries = options.maxConsecutiveSdkRetries ?? 3;
+    this.maxNoProgressStreamRetries = options.maxNoProgressStreamRetries ?? 2;
     this.maxRetryWindowMs = options.maxRetryWindowMs ?? 60000;
     this.toolBatchIdleMs = options.toolBatchIdleMs ?? 35;
     this.toolBatchMaxMs = options.toolBatchMaxMs ?? 250;
@@ -793,7 +794,7 @@ export class CursorTransport {
       }
     } catch (error) {
       let failure = session.retryBudgetExceeded
-        ? new ProviderError('CURSOR_RETRY_EXHAUSTED', 'Cursor auto-reconnect stopped after reaching the retry budget without progress.', ['retry_budget_exceeded'])
+        ? session.retryExhaustedError()
         : session.timedOut ? new ProviderError('TIMEOUT', 'Cursor call timed out') : error;
       if (session.submission) {
         const code = failure instanceof ProviderError ? failure.code : 'CURSOR_SDK_ERROR';

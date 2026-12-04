@@ -29,7 +29,7 @@ const h2ErrorCodes = new Set([
 ]);
 const recognizedCodes = new Set([
   ...timeoutCodes, ...resetCodes, ...unavailableCodes, ...connectCodes, ...inferenceErrorTypes,
-  'connection_stalled', 'retry_budget_exceeded', 'ENOTFOUND', 'ECONNABORTED', 'ENETDOWN', 'EAI_FAIL', 'ENODATA', 'ESERVFAIL',
+  'connection_stalled', 'retry_budget_exceeded', 'no_progress_retry_loop', 'ENOTFOUND', 'ECONNABORTED', 'ENETDOWN', 'EAI_FAIL', 'ENODATA', 'ESERVFAIL',
   'ABORT_ERR', 'ENOSPC', 'TIMEOUT', 'agent_not_found', 'feature_unavailable',
   'ERR_HTTP2_SESSION_ERROR', 'ERR_HTTP2_INVALID_STREAM', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END',
   'RATE_LIMITED', 'RATE_LIMITED_CHANGEABLE', 'RESOURCE_EXHAUSTED',
@@ -41,6 +41,7 @@ const recognizedCodes = new Set([
 const messageTokenPattern = /\b(UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|UND_ERR_SOCKET|EPIPE|ECONNABORTED|ERR_HTTP2_SESSION_ERROR|ERR_HTTP2_INVALID_STREAM|ERR_STREAM_DESTROYED|ERR_STREAM_WRITE_AFTER_END|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|EAI_FAIL|ENOTFOUND|ENETDOWN|IMAGE_TOO_LARGE|MAX_TOKENS|CONVERSATION_TOO_LONG|CONTENT_POLICY|MAX_MODE_REQUIRED|MODEL_NO_LONGER_SUPPORTED|UNSUPPORTED_REGION|OUTDATED_CLIENT)\b/g;
 const messagePhrases = [
   [/\bbidi_append_deadline_exceeded\b/i, 'bidi_append_deadline_exceeded'],
+  [/\bdeadline.?exceeded\b/i, 'deadline_exceeded'],
   [/\bconnection_stalled\b|connection stalled/i, 'connection_stalled'],
   [/\bPING timed out\b/i, 'h2_ping_timeout'],
   [/unsupported content type null/i, 'stream_closed_early'],

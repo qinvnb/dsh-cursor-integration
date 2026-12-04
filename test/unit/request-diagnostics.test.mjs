@@ -280,6 +280,55 @@ test('notifies deduplicated sdk_retry counts and response_headers to turn hooks 
   const results = rows.filter(row => row.event === 'turn_result');
   assert.equal(results.length, 2);
   assert.deepEqual(results[0].facts, ['retry_budget_exceeded']);
-  assert.deepEqual(results[1].facts, ['no recognized error code']);
+  assert.equal(results[1].facts[0], 'no recognized error code');
   assert.equal(results[1].unrecognizedSummary, 'Connect stalled at [url] with [redacted]');
+});
+
+test('records HTTP/2 allowlisted contentType, gRPC trailer status/facts, non-gRPC trailerCount, and request_end summary without secrets', async t => {
+  const { directory, diagnostics } = await fixture(t);
+  const server = http2.createServer();
+  const [client, peer] = duplexPair();
+  server.emit('connection', peer);
+  const h2 = http2.connect('https://api2.cursor.sh', { createConnection: () => client });
+  t.after(() => { h2.destroy(); server.close(); });
+  server.on('stream', (stream, headers) => {
+    const isFirst = headers['x-request-id'] === initial;
+    stream.respond(
+      { ':status': 200, 'content-type': isFirst ? 'application/grpc+proto; charset=utf-8' : 'application/connect+proto' },
+      { waitForTrailers: true },
+    );
+    stream.on('wantTrailers', () => {
+      if (isFirst) {
+        stream.sendTrailers({ 'grpc-status': '4', 'grpc-message': 'deadline_exceeded private-token-xyz' });
+      } else {
+        stream.sendTrailers({ 'x-connect-end': 'private-value' });
+      }
+    });
+    stream.end('ok');
+  });
+  await diagnostics.run('s-trailers', 'proxy', async () => {
+    await exchange(h2, endpoint, initial, initial);
+    await exchange(h2, endpoint, retry, initial);
+  });
+  await diagnostics.close();
+  const raw = await readFile(join(directory, file), 'utf8');
+  assert.doesNotMatch(raw, /private-token-xyz|private-value/);
+  const rows = raw.trim().split('\n').map(JSON.parse);
+  const hdr1 = rows.find(r => r.event === 'response_headers' && r.requestId === initial);
+  const hdr2 = rows.find(r => r.event === 'response_headers' && r.requestId === retry);
+  assert.equal(hdr1.contentType, 'application/grpc+proto');
+  assert.equal(hdr2.contentType, 'application/connect+proto');
+  const tr1 = rows.find(r => r.event === 'response_trailers' && r.requestId === initial);
+  assert.equal(tr1.grpc, 4);
+  assert.equal(tr1.grpcStatus, 'DEADLINE_EXCEEDED');
+  assert.ok(tr1.facts?.includes('deadline_exceeded'));
+  const tr2 = rows.find(r => r.event === 'response_trailers' && r.requestId === retry);
+  assert.equal(tr2.grpc, undefined);
+  assert.equal(tr2.trailerCount, 1);
+  const end1 = rows.find(r => r.event === 'request_end' && r.requestId === initial);
+  assert.equal(end1.grpc, 4);
+  assert.equal(end1.grpcStatus, 'DEADLINE_EXCEEDED');
+  assert.equal(end1.trailersReceived, true);
+  const end2 = rows.find(r => r.event === 'request_end' && r.requestId === retry);
+  assert.equal(end2.trailersReceived, true);
 });

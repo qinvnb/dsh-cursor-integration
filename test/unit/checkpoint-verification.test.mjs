@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { AgentNotFoundError, UnknownAgentError } from '@cursor/sdk';
 import { CursorTransport } from '../../src/transport.js';
 import { checkpointRoot, newDirectory, publish, claim, hasUsableCheckpointSync, sweep } from '../../src/checkpoints.js';
 import {
@@ -559,4 +560,108 @@ test('SDK stream summary after a tool handoff preserves isolated disk resume wit
   assert.deepEqual([creates, resumes, completedTools], [1, 1, 1]);
   assert.match(prompts.at(-1), /FOLLOW_UP_ONLY/);
   assert.doesNotMatch(prompts.at(-1), /ORIGINAL_SUMMARY_FACT/);
+});
+
+test('NativeBridge.beginRun resets per-turn stats so native_reuse text turns seal cleanly and zero-side-effect failures still trigger NATIVE_REUSE_UNAVAILABLE', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-bridge-stats-reset-'));
+  let creates = 0;
+  let sends = 0;
+  let nextStreamError = null;
+  const diagResults = [];
+  const sdk = wrapMockSdk({
+    Agent: {
+      create: async options => {
+        const id = `agent-stats-${++creates}`;
+        return {
+          agentId: id,
+          async send() {
+            const n = ++sends;
+            return {
+              async *stream() {
+                if (nextStreamError) {
+                  const err = nextStreamError;
+                  nextStreamError = null;
+                  throw err;
+                }
+                if (n === 1) {
+                  await options.local.customTools.read.execute({}, { toolCallId: 'tc-turn-1' });
+                }
+                yield { type: 'assistant', message: { content: [{ type: 'text', text: `reply-${n}` }] } };
+              },
+              async wait() { return { status: 'finished', result: `reply-${n}` }; },
+            };
+          },
+          async [Symbol.asyncDispose]() {},
+        };
+      },
+    },
+  });
+
+  const transport = new CursorTransport({
+    checkpointRoot: root,
+    loadSDK: async () => sdk,
+    requestDiagnostics: {
+      run: (_s, _r, fn) => fn({
+        lifecycle() {},
+        degradation() {},
+        toolBatch() {},
+        result(_status, _phase, _run, _res, _fail, _err, summary) { diagResults.push(summary); },
+      }),
+    },
+  });
+  t.after(async () => {
+    await transport.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const read = async (messages, extra = {}) => {
+    const events = [];
+    for await (const e of transport.stream({
+      apiKey: 'k', sessionId: 'sess-stats', model: { id: 'm' },
+      tools: [{ name: 'read', parameters: {} }], validate: () => true,
+      messages, prompt: () => buildCursorPrompt({ messages }),
+      ...extra,
+    })) events.push(e);
+    return events;
+  };
+
+  // Turn 1: dispatches 1 tool call and finishes cleanly
+  const m1 = [msg('user', 'run a tool')];
+  const h1 = await read(m1);
+  const tc1 = h1.find(e => e.type === 'tool-call');
+  assert.ok(tc1);
+  const m1Cont = [...m1, { role: 'assistant', content: [tc1] }, { ...msg('tool', 'ok'), toolCallId: tc1.id }];
+  const ev1 = await read(m1Cont, { continuation: h1.find(e => e.type === 'continuation').token });
+  assert.equal(ev1.find(e => e.type === 'diagnostic')?.summary?.toolBridge?.dispatched, 1);
+  assert.equal(diagResults.at(-1)?.toolCallsDispatched, 1);
+  assert.ok(transport.idle.has('sess-stats'));
+
+  // Turn 2: text-only native_reuse turn MUST see dispatched === 0, pass seal() (expectedHadTools === false), and stay cached in idle
+  const m2 = [...m1Cont, msg('assistant', 'reply-1'), msg('user', 'text only follow up')];
+  const ev2 = await read(m2);
+  assert.equal(ev2.find(e => e.type === 'lifecycle')?.recoveryMode, 'native_reuse');
+  assert.equal(ev2.find(e => e.type === 'diagnostic')?.summary?.toolBridge?.dispatched, 0);
+  assert.equal(diagResults.at(-1)?.toolCallsDispatched, 0);
+  assert.ok(transport.idle.has('sess-stats'), 'Text-only native_reuse turn after a tool turn must seal and remain idle-cached');
+
+  // Turn 3: first-frame AgentNotFoundError on native_reuse after Turn 1 dispatched tools MUST see dispatched === 0 -> NATIVE_REUSE_UNAVAILABLE
+  nextStreamError = new AgentNotFoundError('agent vanished');
+  const m3 = [...m2, msg('assistant', 'reply-2'), msg('user', 'turn 3 should reroute')];
+  await assert.rejects(
+    read(m3, { requireNativeReuse: true }),
+    { code: 'NATIVE_REUSE_UNAVAILABLE' },
+  );
+  assert.equal(diagResults.at(-1)?.toolCallsDispatched, 0);
+
+  // Turn 4 (rebuilt fresh session) -> Turn 5: generic UnknownAgentError (without agent_not_found) MUST NOT trigger NATIVE_REUSE_UNAVAILABLE
+  const m4 = [msg('user', 'fresh turn 4')];
+  await read(m4);
+  assert.ok(transport.idle.has('sess-stats'));
+  nextStreamError = new UnknownAgentError('unclassified error', { isRetryable: false });
+  const m5 = [...m4, msg('assistant', 'reply-4'), msg('user', 'turn 5 generic unknown')];
+  await assert.rejects(
+    read(m5, { requireNativeReuse: true }),
+    err => err instanceof UnknownAgentError && err.code !== 'NATIVE_REUSE_UNAVAILABLE',
+  );
+  assert.equal(diagResults.at(-1)?.toolCallsDispatched, 0);
 });

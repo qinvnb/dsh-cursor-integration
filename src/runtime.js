@@ -65,9 +65,13 @@ export class RuntimeSession {
     this.ended = false;
     this.reconnecting = false;
     this.consecutiveRetries = 0;
+    this.lastRetryAttempt = 0;
+    this.noProgressStreamRetries = 0;
+    this.sawStreamOutputSinceProgress = false;
     this.retryWindowStartedAt = undefined;
     this.retryBudgetTimer = undefined;
     this.retryBudgetExceeded = false;
+    this.retryStopReason = undefined;
     this.stepToolListing = undefined;
     this.modelCallCount = 0;
     this.lastModelCallContext = undefined;
@@ -193,37 +197,67 @@ export class RuntimeSession {
       this.controller.abort();
     }, this.transport.timeoutMs);
   }
-  resetRetryBudget() {
-    this.consecutiveRetries = 0;
-    this.retryWindowStartedAt = undefined;
+  pauseRetryWindow() {
     clearTimeout(this.retryBudgetTimer);
     this.retryBudgetTimer = undefined;
+    this.retryWindowStartedAt = undefined;
   }
-  tripRetryBudget() {
+  resetRetryBudget(resetAttempt = false) {
+    this.consecutiveRetries = 0;
+    this.noProgressStreamRetries = 0;
+    this.sawStreamOutputSinceProgress = false;
+    if (resetAttempt) {
+      this.lastRetryAttempt = 0;
+      this.retryStopReason = undefined;
+    }
+    this.pauseRetryWindow();
+  }
+  tripRetryBudget(reason = 'retry_budget_exceeded') {
     if (this.closed || this.controller.signal.aborted) return;
     this.retryBudgetExceeded = true;
-    clearTimeout(this.retryBudgetTimer);
-    this.retryBudgetTimer = undefined;
-    this.path('自动重连超时止损');
+    this.retryStopReason = reason;
+    this.pauseRetryWindow();
+    this.path(reason === 'no_progress_retry_loop' ? '连续重连无有效进展，已自动止损' : '自动重连超时止损');
     this.controller.abort();
+  }
+  retryExhaustedError() {
+    const reason = this.retryStopReason ?? 'retry_budget_exceeded';
+    return new ProviderError(
+      'CURSOR_RETRY_EXHAUSTED',
+      reason === 'no_progress_retry_loop'
+        ? 'Cursor auto-reconnect stopped after repeated retries streamed output without completing a step.'
+        : 'Cursor auto-reconnect stopped after reaching the retry budget without progress.',
+      [reason],
+    );
   }
   onSdkRetry(attemptNumber) {
     if (this.closed || this.controller.signal.aborted) return;
-    const nextCount = Number.isSafeInteger(attemptNumber) && attemptNumber > 0
-      ? Math.max(this.consecutiveRetries, attemptNumber)
-      : this.consecutiveRetries + 1;
-    if (nextCount === this.consecutiveRetries && this.consecutiveRetries > 0) return;
-    this.consecutiveRetries = nextCount;
+    if (Number.isSafeInteger(attemptNumber) && attemptNumber > 0) {
+      if (attemptNumber <= this.lastRetryAttempt) return;
+      this.lastRetryAttempt = attemptNumber;
+    } else {
+      this.lastRetryAttempt++;
+    }
+    this.consecutiveRetries++;
+    if (this.sawStreamOutputSinceProgress) {
+      this.noProgressStreamRetries++;
+      this.sawStreamOutputSinceProgress = false;
+    }
     this.path('连接波动，正在第 ' + this.consecutiveRetries + ' 次自动重连…');
+    const noProgressLimit = this.transport.maxNoProgressStreamRetries;
+    if (Number.isFinite(noProgressLimit) && noProgressLimit > 0 && this.noProgressStreamRetries >= noProgressLimit) {
+      this.tripRetryBudget('no_progress_retry_loop');
+      return;
+    }
     const limit = this.transport.maxConsecutiveSdkRetries;
     if (Number.isFinite(limit) && limit > 0 && this.consecutiveRetries > limit) {
-      this.tripRetryBudget();
+      this.tripRetryBudget('retry_budget_exceeded');
       return;
     }
     const windowMs = this.transport.maxRetryWindowMs;
     if (this.retryWindowStartedAt === undefined && Number.isFinite(windowMs) && windowMs > 0) {
       this.retryWindowStartedAt = this.transport.now();
-      this.retryBudgetTimer = setTimeout(() => this.tripRetryBudget(), windowMs);
+      this.retryBudgetTimer = setTimeout(() => this.tripRetryBudget('retry_budget_exceeded'), windowMs);
       this.retryBudgetTimer.unref?.();
     }
   }
@@ -237,9 +271,7 @@ export class RuntimeSession {
       this.onSdkRetry(state.attempt);
     } else if (state.state === 'connected') {
       this.reconnecting = false;
-      clearTimeout(this.retryBudgetTimer);
-      this.retryBudgetTimer = undefined;
-      this.retryWindowStartedAt = undefined;
+      this.pauseRetryWindow();
       this.activity();
       if (this.consecutiveRetries > 0) this.path('已重新建立连接，等待模型响应…');
     }
@@ -248,9 +280,7 @@ export class RuntimeSession {
     if (this.closed || this.controller.signal.aborted) return;
     if (!Number.isInteger(http) || http < 200 || http >= 300) return;
     if (grpc !== undefined && grpc !== 0) return;
-    clearTimeout(this.retryBudgetTimer);
-    this.retryBudgetTimer = undefined;
-    this.retryWindowStartedAt = undefined;
+    this.pauseRetryWindow();
     if (this.consecutiveRetries > 0) this.path('已重新建立连接，等待模型响应…');
   }
   onSdkDelta(update, diagnostics) {
@@ -272,6 +302,7 @@ export class RuntimeSession {
         diagnostics?.modelCallUsage?.(ctxUsage);
         this.emit({ type: 'model-call-usage', modelCallId, context: enriched });
       }
+      this.resetRetryBudget();
       this.activity();
       return;
     }
@@ -297,10 +328,14 @@ export class RuntimeSession {
           this.stepToolListing.nonBridgeStartedIds.add(update.callId);
         }
       }
+      this.pauseRetryWindow();
+      this.sawStreamOutputSinceProgress = true;
       this.activity();
       return;
     }
     if (update.type === 'partial-tool-call') {
+      this.pauseRetryWindow();
+      this.sawStreamOutputSinceProgress = true;
       this.activity();
       return;
     }
@@ -327,6 +362,7 @@ export class RuntimeSession {
       this.lastModelCallContext = undefined;
       this.stepLastModelCallContext = undefined;
       this.stepLastModelCallId = undefined;
+      this.resetRetryBudget();
     }
     diagnostics?.sdkCompaction?.({ status, fallback: Boolean(fallback) });
     this.emit({ type: 'sdk-summary', status, fallback: Boolean(fallback) });
@@ -675,11 +711,11 @@ export class RuntimeSession {
     this.parallelBatches = 0;
     this.maxBatchSize = 0;
     this.beginStep();
-    this.resetRetryBudget();
+    this.resetRetryBudget(true);
     this.bridge.beginRun();
     const diagnostics = this.transport.requestDiagnostics;
     const produce = turn => this.transport.networkScope(() => this.produce(turn));
-    const hooks = { onRetry: () => this.onSdkRetry(), onResponseHeaders: (http, grpc) => this.onSdkResponseHeaders(http, grpc) };
+    const hooks = { onRetry: count => this.onSdkRetry(count), onResponseHeaders: (http, grpc) => this.onSdkResponseHeaders(http, grpc) };
     const meta = this.request.diagnosticsMeta;
     this.done = (diagnostics
       ? diagnostics.run(this.sessionId, this.transport.networkRoute, produce, this.transport.agentHttpProtocol, hooks, meta)
@@ -784,7 +820,12 @@ export class RuntimeSession {
         const hasText = event.type === 'assistant' && event.message.content.some(part => part.type === 'text' && part.text);
         const visible = hasThinking || hasText;
         if (visible) emittedVisibleContent = true;
-        if (visible || event.type === 'tool_call') this.resetRetryBudget();
+        if (event.type === 'tool_call' && event.status === 'completed') {
+          this.resetRetryBudget();
+        } else if (visible || event.type === 'tool_call') {
+          this.pauseRetryWindow();
+          this.sawStreamOutputSinceProgress = true;
+        }
         if (hasReasoningNeeded(firstReasoning, hasThinking)) { firstReasoning = true; timing('firstReasoningMs', start); }
         if (!firstText && hasText) { firstText = true; timing('firstTextMs', start); }
         if (!content && visible) {
@@ -863,7 +904,7 @@ export class RuntimeSession {
         ? new ProviderError('NATIVE_REUSE_UNAVAILABLE', 'Native SDK state is no longer available',
           [this.store?.integrityFailure ? 'checkpoint_blob_corrupt' : 'sdk_agent_not_found'])
         : this.retryBudgetExceeded
-          ? new ProviderError('CURSOR_RETRY_EXHAUSTED', 'Cursor auto-reconnect stopped after reaching the retry budget without progress.', ['retry_budget_exceeded'])
+          ? this.retryExhaustedError()
           : this.timedOut ? new ProviderError('TIMEOUT', 'Cursor call timed out') :
             describeNetworkFailure(error, 'Cursor model request') ?? error;
       diagnostics?.result(this.retryBudgetExceeded ? 'error' : this.timedOut ? 'timeout' : this.controller.signal.aborted ? 'cancelled' : 'error', phase, run, result, failure, error, {

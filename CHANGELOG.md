@@ -2,6 +2,13 @@
 
 All notable changes to `dsh-cursor-integration` are documented in this file.
 
+## [0.2.3] — 2026-12-04 — Retry Budget Hardening, Per-Turn Bridge Stats Reset & HTTP/2 Trailer Diagnostics
+
+- Reset `NativeBridge` per-turn `stats` (`dispatched`, `deduped`, `validationErrors`, `validationByRule`, `bridgeLatencyMs`) inside `beginRun()`, preventing stale tool-dispatch counts from earlier `native_reuse` turns from breaking `seal()` (`expectedHadTools`) or blocking zero-side-effect `AgentNotFoundError` (`NATIVE_REUSE_UNAVAILABLE`) recovery.
+- Fixed SDK auto-retry double-counting and premature abort after durable progress by forwarding deduplicated retry counts from `request-diagnostics` and separating monotonic `lastRetryAttempt` deduplication from post-progress `consecutiveRetries`.
+- Hardened no-progress retry detection (`maxNoProgressStreamRetries = 2`, fact `no_progress_retry_loop`): only completed step progress (`model-call-completed`, completed `tool_call`, host tool handoff/continuation, and `summary` completed) resets retry counters, while in-flight streaming (`thinking`, `assistant`, `tool-call-started`, `partial-tool-call`, running `tool_call`) pauses the connection-wait window without resetting consecutive or no-progress retry counts.
+- Enhanced `request-diagnostics` to record allowlisted `contentType` (`application/connect+proto` vs `application/grpc*`), observe HTTP/2 `trailers` before `request_end` via stream `close`, and capture `grpc` / `grpcStatus` / allowlisted trailer `facts` / `trailerCount` without leaking secrets.
+
 ## [0.2.2] — 2026-12-04 — Durable SQLite Checkpoints and Native Session Recovery
 
 - Use the official SDK SQLite store with `persistRunEvents: false` to reduce checkpoint write amplification. DSH history remains the source for semantic rebuilds.

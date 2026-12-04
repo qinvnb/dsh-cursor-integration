@@ -18,7 +18,52 @@ const requestId = value => typeof value === 'string' && uuid.test(value) ? value
 const runId = value => typeof value === 'string' && value.startsWith('run-') ? requestId(value.slice(4)) : undefined;
 const statusCode = value => (typeof value === 'number' || typeof value === 'string' && /^\d{3}$/.test(value)) &&
   Number.isInteger(Number(value)) && Number(value) >= 100 && Number(value) <= 599 ? Number(value) : undefined;
-const grpcCode = value => typeof value === 'string' && /^(?:[0-9]|1[0-6])$/.test(value) ? Number(value) : undefined;
+const grpcStatusNames = [
+  'OK', 'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED',
+  'NOT_FOUND', 'ALREADY_EXISTS', 'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED',
+  'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE', 'UNIMPLEMENTED',
+  'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED',
+];
+const headerValue = (headers, name) => {
+  if (!headers || typeof headers !== 'object') return undefined;
+  const raw = headers[name];
+  return Array.isArray(raw) ? raw[0] : raw;
+};
+const grpcCode = value => {
+  const raw = Array.isArray(value) ? value[0] : value;
+  const str = typeof raw === 'number' && Number.isInteger(raw) ? String(raw) : typeof raw === 'string' ? raw.trim() : '';
+  return /^(?:[0-9]|1[0-6])$/.test(str) ? Number(str) : undefined;
+};
+const allowedContentTypes = new Set([
+  'application/connect+proto', 'application/connect+json',
+  'application/grpc', 'application/grpc+proto', 'application/grpc-web', 'application/grpc-web+proto',
+  'application/json', 'application/proto', 'text/event-stream', 'text/plain',
+]);
+const safeContentType = value => {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== 'string') return undefined;
+  const media = raw.split(';', 1)[0].trim().toLowerCase();
+  return allowedContentTypes.has(media) ? media : undefined;
+};
+function parseGrpcTrailers(headers) {
+  if (!headers || typeof headers !== 'object') return undefined;
+  const code = grpcCode(headerValue(headers, 'grpc-status') ?? headerValue(headers, 'trailer-grpc-status'));
+  const keys = Object.keys(headers);
+  if (code === undefined) {
+    return keys.length ? { trailerCount: keys.length } : undefined;
+  }
+  const out = { grpc: code, grpcStatus: grpcStatusNames[code] };
+  if (code !== 0) {
+    const rawMsg = headerValue(headers, 'grpc-message') ?? headerValue(headers, 'trailer-grpc-message');
+    if (typeof rawMsg === 'string' && rawMsg.trim()) {
+      let decoded = rawMsg;
+      try { decoded = decodeURIComponent(rawMsg); } catch {}
+      const facts = sdkCreateDiagnostic(new Error(decoded)).filter(f => f !== 'no recognized error code');
+      if (facts.length) out.facts = facts;
+    }
+  }
+  return out;
+}
 const providerCodes = new Set([
   'ABORTED', 'TIMEOUT', 'CURSOR_RATE_LIMITED', 'CURSOR_AUTH_FAILED', 'CURSOR_SERVICE_FAILED',
   'CURSOR_CONTEXT_TOO_LONG', 'CONTEXT_WINDOW_EXCEEDED', 'CURSOR_MAX_MODE_REQUIRED',
@@ -97,8 +142,18 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
       originalRequestId: requestId(headers('x-original-request-id')),
     };
     const started = performance.now();
+    const state = { grpc: undefined, trailersReceived: false };
     const record = (event, extra) => {
-      turn.record(event, { ...properties, ms: Math.round(performance.now() - started), ...extra });
+      if (extra?.grpc !== undefined) state.grpc = extra.grpc;
+      if (event === 'response_trailers') state.trailersReceived = true;
+      const enriched = event === 'request_end'
+        ? {
+            ...(state.grpc !== undefined ? { grpc: state.grpc, grpcStatus: grpcStatusNames[state.grpc] } : {}),
+            ...(state.trailersReceived ? { trailersReceived: true } : {}),
+            ...extra,
+          }
+        : extra;
+      turn.record(event, { ...properties, ms: Math.round(performance.now() - started), ...enriched });
       if (event === 'response_headers') {
         try { turn.onResponseHeaders?.(extra?.http, extra?.grpc, properties); } catch {}
       }
@@ -118,16 +173,34 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
     'http2.client.stream.created': ({ stream, headers }) => {
       const record = startExchange(stream, headers[':authority'], headers[':path'], 'h2', name => headers[name]);
       if (!record) return;
-      stream.once('trailers', headers => {
-        const code = grpcCode(headers['grpc-status']);
-        if (code !== undefined) record('response_trailers', { grpc: code });
+      let ended = false;
+      const finish = () => {
+        if (ended) return;
+        ended = true;
+        exchanges.delete(stream);
+        record('request_end', { resetCode: stream.rstCode });
+      };
+      stream.once('trailers', trailerHeaders => {
+        const parsed = parseGrpcTrailers(trailerHeaders);
+        if (parsed) record('response_trailers', parsed);
       });
+      // Node publishes http2.client.stream.close before emitting JS 'trailers';
+      // listening to 'close' on the stream guarantees trailers are observed before request_end.
+      stream.once('close', finish);
     },
     'http2.client.stream.finish': ({ stream, headers }) => {
-      exchanges.get(stream)?.('response_headers', { http: statusCode(headers[':status']), grpc: grpcCode(headers['grpc-status']) });
+      const grpc = grpcCode(headerValue(headers, 'grpc-status'));
+      const contentType = safeContentType(headerValue(headers, 'content-type'));
+      exchanges.get(stream)?.('response_headers', {
+        http: statusCode(headerValue(headers, ':status')),
+        grpc,
+        ...(grpc !== undefined ? { grpcStatus: grpcStatusNames[grpc] } : {}),
+        ...(contentType ? { contentType } : {}),
+      });
     },
     'http2.client.stream.error': ({ stream, error }) => exchanges.get(stream)?.('network_error', { facts: sdkCreateDiagnostic(error) }),
     'http2.client.stream.close': ({ stream }) => {
+      if (typeof stream?.once === 'function') return;
       exchanges.get(stream)?.('request_end', { resetCode: stream.rstCode });
       exchanges.delete(stream);
     },
@@ -138,11 +211,18 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
       let responded = false;
       request.once('response', response => {
         responded = true;
-        record('response_headers', { http: statusCode(response.statusCode), grpc: grpcCode(response.headers['grpc-status']) });
+        const grpc = grpcCode(headerValue(response.headers, 'grpc-status'));
+        const contentType = safeContentType(headerValue(response.headers, 'content-type'));
+        record('response_headers', {
+          http: statusCode(response.statusCode),
+          grpc,
+          ...(grpc !== undefined ? { grpcStatus: grpcStatusNames[grpc] } : {}),
+          ...(contentType ? { contentType } : {}),
+        });
         response.once?.('error', error => record('network_error', { facts: sdkCreateDiagnostic(error) }));
         response.once('close', () => {
-          const code = grpcCode(response.trailers['grpc-status']);
-          if (code !== undefined) record('response_trailers', { grpc: code });
+          const parsed = parseGrpcTrailers(response.trailers);
+          if (parsed) record('response_trailers', parsed);
           record('request_end', { responseComplete: response.complete, ...(response.aborted ? { responseAborted: true } : {}) });
         });
       });

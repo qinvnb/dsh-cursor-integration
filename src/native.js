@@ -288,13 +288,6 @@ export class NativeBridge {
     this.maxIdenticalCorrections = options.maxIdenticalCorrections ?? 2;
     this.maxProgressivePerTool = options.maxProgressivePerTool ?? 4;
     this.maxStepValidationFailures = options.maxStepValidationFailures ?? 8;
-    this.stats = {
-      dispatched: 0,
-      deduped: 0,
-      validationErrors: 0,
-      validationByRule: {},
-      bridgeLatencyMs: [],
-    };
     this.beginRun();
     this.setTools(tools);
   }
@@ -324,6 +317,13 @@ export class NativeBridge {
     this.validationExhausted = false;
     this.identicalStreaks = new Map();
     this.progressiveByTool = new Map();
+    this.stats = {
+      dispatched: 0,
+      deduped: 0,
+      validationErrors: 0,
+      validationByRule: {},
+      bridgeLatencyMs: [],
+    };
   }
   rememberRuntimeContext(messages) {
     for (const item of latestRuntimeContext(messages)) {
