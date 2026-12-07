@@ -14,6 +14,7 @@
 </p>
 
 <p align="center">
+  <a href="readme-en.md">English</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#配置参考">配置参考</a> ·
   <a href="#常见问题">常见问题</a> ·
