@@ -7,7 +7,7 @@
 <p align="center">在 DSH 中通过 Cursor 官方 SDK 接入模型，提供多账号会话绑定、原生会话复用、上下文校准与用量状态栏。</p>
 
 <p align="center">
-  <a href="https://github.com/qinvnb/dsh-cursor-integration/releases/latest"><img src="https://img.shields.io/badge/version-0.2.1-2563eb" alt="Version 0.2.1"></a>
+  <a href="https://github.com/qinvnb/dsh-cursor-integration/releases/latest"><img src="https://img.shields.io/github/v/release/qinvnb/dsh-cursor-integration?color=2563eb" alt="GitHub 最新发布版本"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D24.9-339933" alt="Node.js >= 24.9">
   <img src="https://img.shields.io/badge/%40cursor%2Fsdk-1.5.3-111827" alt="@cursor/sdk 1.5.3">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6b7280" alt="MIT License"></a>
@@ -28,6 +28,7 @@
 1. 从 [GitHub Releases](https://github.com/qinvnb/dsh-cursor-integration/releases/latest) 下载最新的 `.tgz` 离线安装包，在 DSH 插件管理器中填写文件的本机绝对路径并安装。
 2. 进入 DSH 设置 → **Cursor 集成**，填写账号名称和 API Key 并保存（多账号可依次添加）。
 3. 在 **模型目录** 中拉取账号可用模型并按需添加；点开单个模型可调整显示名称、图片能力、上下文容量、Fast Mode 与 Max Mode。
+4. 回到 DSH 对话，在输入框的模型选择器选中刚添加的 Cursor 模型，发送一条测试消息。看到模型正常回复后，接入即完成。
 
 > **升级说明**：覆盖安装新版 `.tgz` 不会清除 `~/.dsh/storages/dsh-cursor-integration/` 下已保存的账号缓存、历史会话记录与磁盘检查点。
 
