@@ -2,7 +2,7 @@ import {build} from 'esbuild';
 import {mkdir,writeFile} from 'node:fs/promises';
 const result=await build({
   entryPoints:['client/index.js'],bundle:true,write:false,format:'cjs',
-  platform:'browser',external:['react','@deepseek-ai/dsh-client-ui-primitives'],minify:false,
+  platform:'browser',external:['react','@deepseek-ai/dsh-client-ui-primitives'],minify:true,charset:'utf8',
 });
 await mkdir('src',{recursive:true});
 const code=result.outputFiles[0].text;

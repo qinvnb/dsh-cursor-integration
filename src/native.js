@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { ProviderError } from './provider.js';
+import { fileChange, fileToolGuidance, recordFileResult } from './file-workflow.js';
 import {
   extractSystemPrompt,
   formatRuntimeContextUpdates,
@@ -59,21 +60,48 @@ const canonicalContent = content => {
   return content;
 };
 
-export const historyIdentity = messages => {
-  const hash = createHash('sha256');
-  hash.update('[');
-  for (let i = 0; i < messages.length; i++) {
-    if (i > 0) hash.update(',');
+function appendHistory(hash, messages, start, end) {
+  // Amortize JSON encoding and hash updates for ordinary text. Keep large
+  // messages and multipart/tool payloads streaming one at a time.
+  const batch = [];
+  let needsComma = start > 0;
+  const flush = () => {
+    if (needsComma) hash.update(',');
+    // Only the outer array delimiters belong to the batch.
+    hash.update(batch.length === 1 ? JSON.stringify(batch[0]) : JSON.stringify(batch).slice(1, -1));
+    needsComma = true;
+    batch.length = 0;
+  };
+  for (let i = start; i < end; i++) {
     const m = messages[i];
     const content = canonicalContent(m.content);
     const payload = m.toolCallId === undefined && m.isError === undefined
       ? { role: m.role, content }
       : { role: m.role, content, toolCallId: m.toolCallId, isError: m.isError };
-    hash.update(JSON.stringify(payload));
+    const compact = (m.role === 'user' || m.role === 'assistant') &&
+      Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' &&
+      typeof content[0].text === 'string' && content[0].text.length <= 8192;
+    if (!compact && batch.length) flush();
+    batch.push(payload);
+    if (!compact || batch.length === 8) flush();
   }
-  hash.update(']');
-  return hash.digest('hex');
-};
+  if (batch.length) flush();
+  return hash;
+}
+
+export const historyIdentity = messages =>
+  appendHistory(createHash('sha256').update('['), messages, 0, messages.length).update(']').digest('hex');
+
+// Finish only within the same synchronous handoff. Recovery can yield and
+// change the history, so it must take a fresh digest after its last await.
+export function beginContinuationHash(history, prefixLength) {
+  const end = Math.min(prefixLength, history.length);
+  const hash = appendHistory(createHash('sha256').update('['), history, 0, end);
+  return {
+    prefixHash: hash.copy().update(']').digest('hex'),
+    finish: () => appendHistory(hash, history, end, history.length).update(']').digest('hex'),
+  };
+}
 
 /**
  * Create a per-operation stable-history prefix hasher. Deduplicates repeated
@@ -86,6 +114,7 @@ export function createHistoryHasher(messages) {
   if (Array.isArray(messages) && Object.isFrozen(messages)) {
     const entry = frozenEntryFor(messages);
     return {
+      sourceMessages: messages,
       history: entry.stable,
       hashPrefix(size) {
         let h = entry.prefixHashes.get(size);
@@ -100,6 +129,7 @@ export function createHistoryHasher(messages) {
   const history = stableHistory(messages);
   const localHashes = new Map();
   return {
+    sourceMessages: messages,
     history,
     hashPrefix(size) {
       let h = localHashes.get(size);
@@ -294,12 +324,17 @@ export class NativeBridge {
   setTools(tools) {
     this.tools = tools ?? [];
     this.customTools = {};
-    for (const tool of this.tools) {
+    this.allowedSdkToolNames = new Set(['mcp']);
+    this.allowedToolSuffixes = [];
+    for (const tool of fileToolGuidance(this.tools)) {
       if (Object.hasOwn(this.customTools, tool.name)) throw new ProviderError('INVALID_TOOLS', 'Duplicate tool name');
       const annotations = pickAnnotations(tool.annotations);
       const outputSchema = tool.outputSchema && typeof tool.outputSchema === 'object' && !Array.isArray(tool.outputSchema)
         ? tool.outputSchema
         : undefined;
+      this.allowedSdkToolNames.add(tool.name);
+      this.allowedSdkToolNames.add('custom-user-tools-' + tool.name);
+      this.allowedToolSuffixes.push('__' + tool.name);
       Object.defineProperty(this.customTools, tool.name, {
         enumerable: true,
         value: {
@@ -312,7 +347,17 @@ export class NativeBridge {
       });
     }
   }
-  beginRun() {
+  isAllowedToolName(name) {
+    if (!this.tools.length || typeof name !== 'string') return false;
+    if (this.allowedSdkToolNames.has(name)) return true;
+    for (let i = 0; i < this.allowedToolSuffixes.length; i++) {
+      if (name.endsWith(this.allowedToolSuffixes[i])) return true;
+    }
+    return false;
+  }
+  beginRun(priorSections) {
+    this.fileSections = new Map();
+    this.priorSections = priorSections?.size ? new Map(priorSections) : undefined;
     this.validationFailures = 0;
     this.validationExhausted = false;
     this.identicalStreaks = new Map();
@@ -450,6 +495,7 @@ export class NativeBridge {
       this.pending.set(event.id, {
         name: event.name,
         arguments: event.arguments,
+        fileChange: fileChange(tool, args),
         sdkId,
         dispatchedAt: startedAt,
         resolve,
@@ -470,17 +516,34 @@ export class NativeBridge {
     if (index < 0 || tail.some(m => m.role !== 'tool' && !isRuntimeContext(m) && !isToolUpdateDeveloperMessage(m))) {
       throw new ProviderError('TOOL_RESULT_MISMATCH', 'Continuation requires exact results and sourced runtime context');
     }
-    if (tail.some(m => m.role === 'tool' && !ids.includes(m.toolCallId))) {
-      throw new ProviderError('TOOL_RESULT_MISMATCH', 'Unexpected tool result');
+    const idSet = new Set(ids);
+    const resultsById = new Map();
+    for (const m of tail) {
+      if (m.role !== 'tool') continue;
+      if (!idSet.has(m.toolCallId)) {
+        throw new ProviderError('TOOL_RESULT_MISMATCH', 'Unexpected tool result');
+      }
+      const list = resultsById.get(m.toolCallId);
+      if (list) list.push(m);
+      else resultsById.set(m.toolCallId, [m]);
+    }
+    const callsById = new Map();
+    for (const m of messages) {
+      if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
+      for (const part of m.content) {
+        if (part.type !== 'tool-call' || !idSet.has(part.id)) continue;
+        const list = callsById.get(part.id);
+        if (list) list.push(part);
+        else callsById.set(part.id, [part]);
+      }
     }
     const changes = latestRuntimeContext(messages).filter(m =>
       this.runtimeContext.get(m.source.kind) !== JSON.stringify(m.content),
     ).map(m => ({ role: m.role, content: m.content, kind: m.source.kind }));
     return ids.map((id, position) => {
       const pending = this.pending.get(id);
-      const results = tail.filter(m => m.role === 'tool' && m.toolCallId === id);
-      const calls = messages.flatMap(m => m.role === 'assistant' ? m.content : [])
-        .filter(part => part.type === 'tool-call' && part.id === id);
+      const results = resultsById.get(id) ?? [];
+      const calls = callsById.get(id) ?? [];
       if (!pending || results.length !== 1 || calls.length !== 1 ||
           calls[0].name !== pending.name || calls[0].arguments !== pending.arguments) {
         throw new ProviderError('TOOL_RESULT_MISMATCH', 'Tool result does not match its delivered request');
@@ -505,8 +568,8 @@ export class NativeBridge {
       return [id, pending, augmented];
     });
   }
-  resume(messages, ids) {
-    const batch = this.results(messages, ids);
+  resume(messages, ids, prevalidatedBatch) {
+    const batch = prevalidatedBatch ?? this.results(messages, ids);
     this.rememberRuntimeContext(messages);
     for (const [id, pending, result] of batch) {
       this.pending.delete(id);
@@ -518,6 +581,8 @@ export class NativeBridge {
       const structuredContent = Object.hasOwn(result, kStructuredContent)
         ? result[kStructuredContent]
         : tryStructuredContent(result);
+      const note = recordFileResult(this.fileSections, this.stats, pending.fileChange, result, this.priorSections);
+      if (note) content.push({ type: 'text', text: note });
       pending.resolve({
         content,
         isError: result.isError === true,
@@ -541,6 +606,7 @@ export class NativeBridge {
       dispatched: this.stats.dispatched,
       deduped: this.stats.deduped,
       validationErrors: this.stats.validationErrors,
+      ...(this.stats.fileWrites ? { fileWrites: { ...this.stats.fileWrites } } : {}),
       ...(Object.keys(this.stats.validationByRule).length ? { validationByRule: { ...this.stats.validationByRule } } : {}),
       avgBridgeMs,
     };
@@ -550,6 +616,8 @@ export class NativeBridge {
     const error = new ProviderError('ABORTED', 'Tool bridge cancelled');
     for (const waiting of this.pending.values()) waiting.reject(error);
     this.pending.clear();
+    this.fileSections.clear();
+    this.priorSections = undefined;
     this.sdkCalls.clear();
   }
 }

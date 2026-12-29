@@ -15,8 +15,13 @@ export function sanitizeLocalUsageCache(raw){
   for(const [id,entry] of Object.entries(raw.sessions)){
     if(typeof id!=='string'||!id||!entry||typeof entry!=='object'||Array.isArray(entry)||!Array.isArray(entry.calls))continue;
     const fp=typeof entry.fp==='string'&&entry.fp?entry.fp:null;
+    sessions[id]={fp,calls:sanitizeLocalUsageCalls(entry.calls)};
+  }
+  return {version:1,updatedAt:raw.updatedAt,sessions};
+}
+export function sanitizeLocalUsageCalls(raw){
     const calls=[];
-    for(const c of entry.calls){
+    for(const c of raw){
       if(!c||typeof c!=='object'||Array.isArray(c)||!Number.isFinite(c.time))continue;
       const model=typeof c.model==='string'&&c.model?c.model:'unknown';
       if(c.kind==='retry'){calls.push({kind:'retry',time:c.time,model});continue;}
@@ -34,9 +39,7 @@ export function sanitizeLocalUsageCache(raw){
         sdkSends:safeInt(c.sdkSends)??0,sdkCreates:safeInt(c.sdkCreates)??0,sdkResumes:safeInt(c.sdkResumes)??0,
       });
     }
-    sessions[id]={fp,calls};
-  }
-  return {version:1,updatedAt:raw.updatedAt,sessions};
+    return calls;
 }
 export function loadDefaults(){try{return JSON.parse(readFileSync(join(dir,'account-defaults.json'),'utf8'));}catch{return {};}}
 export function saveDefaults(value){mkdirSync(dir,{recursive:true});const target=join(dir,'account-defaults.json');const tmp=target+'.'+process.pid+'.tmp';writeFileSync(tmp,JSON.stringify(value),{mode:0o600});renameSync(tmp,target);}

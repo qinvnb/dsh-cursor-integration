@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { RuntimeSession } from './runtime.js';
 import { bounded, ProviderError } from './provider.js';
-import { agentSessionIdentity, bridgeIdentity, createHistoryHasher, historyIdentity, stableHistory, isPrunedHistory } from './native.js';
+import { agentSessionIdentity, beginContinuationHash, bridgeIdentity, createHistoryHasher, historyIdentity, stableHistory, isPrunedHistory } from './native.js';
 import { claim, hasUsableCheckpointSync, publish } from './checkpoints.js';
 import { openCheckpointStore } from './checkpoint-store.js';
 import { extractWorkspacePath, isRemoteContext, latestRuntimeContext } from './request-context.js';
@@ -299,7 +299,7 @@ export class CursorTransport {
   hasReusableNativeState(sessionId, probe = {}) {
     if (!sessionId) return null;
     if (!probe.excludeContinuation && this.hasActiveContinuation(sessionId)) return 'continuation';
-    const hasher = Array.isArray(probe.messages) ? createHistoryHasher(probe.messages) : undefined;
+    const hasher = probe.historyHasher && probe.historyHasher.sourceMessages === probe.messages ? probe.historyHasher : (Array.isArray(probe.messages) ? createHistoryHasher(probe.messages) : undefined);
     const cached = this.idle.get(sessionId);
     if (cached && !cached.closed && !cached.controller.signal.aborted && cached.verifiedCheckpoint && matchesReusableCandidate(cached, probe, hasher)) {
       return 'idle';
@@ -320,10 +320,10 @@ export class CursorTransport {
     }
     return null;
   }
-  submittedRequest(token, request, session) {
+  submittedRequest(token, session, identity, historyHash) {
     const entry = {
-      identity: bridgeIdentity(request),
-      history: historyIdentity(stableHistory(request.messages)),
+      identity,
+      history: historyHash,
       until: this.now() + this.timeoutMs,
     };
     for (const [key, value] of this.submitted) if (value.failure && value.until <= this.now()) this.submitted.delete(key);
@@ -361,11 +361,12 @@ export class CursorTransport {
     if (!this.isCurrentEpoch(session)) {
       throw new ProviderError('ABORTED', 'Session was superseded by a newer turn', ['superseded_session_epoch']);
     }
-    const identityChanged = session.identity !== bridgeIdentity(request);
+    const reqIdentity = bridgeIdentity(request);
+    const identityChanged = session.identity !== reqIdentity;
     const history = stableHistory(request.messages);
-    const prefix = history.slice(0, session.prefix.length);
-    const changed = historyIdentity(prefix) !== session.prefixHash;
-    const pruned = changed && isPrunedHistory(session.prefix, prefix);
+    const hash = beginContinuationHash(history, session.prefix.length);
+    const changed = hash.prefixHash !== session.prefixHash;
+    const pruned = changed && isPrunedHistory(session.prefix, history.slice(0, session.prefix.length));
     if (session.ended || (changed && !pruned) || identityChanged) {
       const historyRebuild = session.ended || (changed && !pruned);
       const nextRemote = isRemoteContext(request.system, request.messages);
@@ -378,33 +379,49 @@ export class CursorTransport {
           throw new ProviderError('TOOL_RESULT_MISMATCH', 'Recovery requires the exact persisted call and result');
         }
       }
-      const original = typeof request.prompt === 'function' ? request.prompt() : request.prompt;
-      const suffix = historyRebuild
-        ? '\nRecovery task: Tool results are authoritative. Explain completed results and remaining work. Do not execute or request any tools or repeat completed commands.'
-        : '\nRecovery note: Model, tools, or system configuration changed while host tools were running. Persisted tool results in the conversation history are authoritative and already completed. Do not repeat completed tool calls; continue the remaining work with the current configuration.';
-      const text = (typeof original === 'string' ? original : original.text) + suffix;
-      const reasonCode = historyRebuild
-        ? (session.ended ? 'stream_ended_mid_tool' : 'history_rewritten_mid_tool')
-        : boundaryChanged ? 'execution_boundary_changed' : 'config_changed_mid_tool';
-      const label = historyRebuild
-        ? '按已保存的工具结果重建'
-        : boundaryChanged ? '执行环境边界已变化，按已保存历史重建' : '配置已变化，按已保存历史重建';
-      const prompt = typeof original === 'string' ? text : { ...original, text };
-      const tools = historyRebuild ? [] : request.tools;
-      request.checkSemanticRebuildBudget?.(reasonCode, prompt, tools);
-      // A rejected preflight leaves the handoff available for a retry with the
-      // same completed tools and a different window or compacted history.
+      // A terminal refusal may arrive while the host is still running tools.
+      // Rebuilding with the same model would send the rejected request again.
+      if (session.ended && session.request.model?.id === request.model?.id) {
+        const refusal = session.queue.find(e => e.type === 'failure' && e.error?.code === 'CURSOR_REGION_RESTRICTED');
+        if (refusal) throw refusal.error;
+      }
+      // Reserve the handoff before yielding. Expiry and supersession may still
+      // detach it, so check ownership again before touching the running agent.
       session.busy = true;
-      session.token = undefined;
-      clearTimeout(session.recoveryTimer);
-      session.recoveryTimer = undefined;
-      clearTimeout(session.handoffTimer);
-      session.handoffTimer = undefined;
-      session.superseded = true;
-      session.checkpoint = undefined;
-      session.bridge.close();
-      session.controller.abort();
+      let retiring = false;
       try {
+        await request.resolveAllImages?.(request.signal);
+        this.check(request.apiKey, request.signal);
+        request.assertRouteCurrent?.();
+        if (!this.isCurrentEpoch(session) || this.continuations.get(request.continuation) !== session) {
+          throw new ProviderError('ABORTED', 'Continuation expired or was superseded during recovery');
+        }
+        const original = typeof request.prompt === 'function' ? request.prompt() : request.prompt;
+        const suffix = historyRebuild
+          ? '\nRecovery task: Tool results are authoritative. Explain completed results and remaining work. Do not execute or request any tools or repeat completed commands.'
+          : '\nRecovery note: Model, tools, or system configuration changed while host tools were running. Persisted tool results in the conversation history are authoritative and already completed. Do not repeat completed tool calls; continue the remaining work with the current configuration.';
+        const text = (typeof original === 'string' ? original : original.text) + suffix;
+        const reasonCode = historyRebuild
+          ? (session.ended ? 'stream_ended_mid_tool' : 'history_rewritten_mid_tool')
+          : boundaryChanged ? 'execution_boundary_changed' : 'config_changed_mid_tool';
+        const label = historyRebuild
+          ? '按已保存的工具结果重建'
+          : boundaryChanged ? '执行环境边界已变化，按已保存历史重建' : '配置已变化，按已保存历史重建';
+        const prompt = typeof original === 'string' ? text : { ...original, text };
+        const tools = historyRebuild ? [] : request.tools;
+        request.checkSemanticRebuildBudget?.(reasonCode, prompt, tools);
+        // A rejected preflight leaves the handoff available for a retry with the
+        // same completed tools and a different window or compacted history.
+        retiring = true;
+        session.token = undefined;
+        clearTimeout(session.recoveryTimer);
+        session.recoveryTimer = undefined;
+        clearTimeout(session.handoffTimer);
+        session.handoffTimer = undefined;
+        session.superseded = true;
+        session.checkpoint = undefined;
+        session.bridge.close();
+        session.controller.abort();
         await this.settleSession(session, { timeoutMs: 5000, signal: request.signal });
         this.check(request.apiKey, request.signal);
         request.assertRouteCurrent?.();
@@ -423,11 +440,11 @@ export class CursorTransport {
           epoch: session.epoch,
         });
         this.expire(request.continuation);
-        this.submittedRequest(request.continuation, request, recovered);
+        this.submittedRequest(request.continuation, recovered, reqIdentity, historyIdentity(history));
         return recovered;
       } finally {
         session.busy = false;
-        if (this.continuations.get(request.continuation) === session) {
+        if (retiring && this.continuations.get(request.continuation) === session) {
           session.ended = true;
           session.recoveryTimer = setTimeout(() => this.expire(request.continuation), this.timeoutMs);
           session.recoveryTimer.unref?.();
@@ -435,7 +452,7 @@ export class CursorTransport {
       }
     }
     const ids = session.pendingCalls.map(call => call.id);
-    session.bridge.results(request.messages, ids);
+    const batch = session.bridge.results(request.messages, ids);
     if (pruned) session.historyPruned = true;
     session.bindSignal(request.signal);
     clearTimeout(session.recoveryTimer);
@@ -446,8 +463,8 @@ export class CursorTransport {
     session.token = undefined;
     session.recoveryMode = 'native_tool_continuation';
     session.beginStep();
-    this.submittedRequest(request.continuation, request, session);
-    session.bridge.resume(request.messages, ids);
+    this.submittedRequest(request.continuation, session, reqIdentity, hash.finish());
+    session.bridge.resume(request.messages, ids, batch);
     session.resetRetryBudget();
     session.activity();
     return session;
@@ -472,7 +489,7 @@ export class CursorTransport {
       request.assertRouteCurrent?.();
       this.assertCurrentEpoch(request.sessionId, epoch);
     }
-    const hasher = createHistoryHasher(request.messages);
+    const hasher = request.historyHasher && request.historyHasher.sourceMessages === request.messages ? request.historyHasher : createHistoryHasher(request.messages);
     const history = hasher.history;
     const snapshot = latestRuntimeContext(request.messages).find(m => m.source.kind === 'runtime-context');
     const workspace = snapshot?.source.sections?.find(s => s.name === 'working-directory:current')?.text;
@@ -592,6 +609,12 @@ export class CursorTransport {
     }
     if (!saved && request.requireNativeReuse) {
       throw new ProviderError('NATIVE_REUSE_UNAVAILABLE', reason, [reasonCode]);
+    }
+    if (!saved) {
+      await request.resolveAllImages?.(request.signal);
+      this.check(request.apiKey, request.signal);
+      request.assertRouteCurrent?.();
+      if (epoch !== undefined) this.assertCurrentEpoch(request.sessionId, epoch);
     }
     if (!saved && !request.purpose && request.checkSemanticRebuildBudget) {
       request.checkSemanticRebuildBudget(reasonCode);
@@ -796,12 +819,21 @@ export class CursorTransport {
       let failure = session.retryBudgetExceeded
         ? session.retryExhaustedError()
         : session.timedOut ? new ProviderError('TIMEOUT', 'Cursor call timed out') : error;
+      // A watchdog or reconnection abort can bypass the queued turn summary.
+      // Preserve only the counters, including when a submitted handoff is retried.
+      const fileProgress = session.fileProgress?.snapshot();
+      if (fileProgress && failure instanceof ProviderError && failure.code !== 'ABORTED') {
+        failure = new ProviderError(failure.code, failure.message, failure.facts, failure.causeCode, {
+          ...failure.meta, fileProgress,
+        });
+      }
       if (session.submission) {
         const code = failure instanceof ProviderError ? failure.code : 'CURSOR_SDK_ERROR';
         const facts = failure instanceof ProviderError ? failure.facts : undefined;
         const meta = failure instanceof ProviderError ? failure.meta : undefined;
         const detail = facts?.length ? code + ': ' + facts.join(', ') : code;
         if (code !== 'ABORTED') failure = new ProviderError(code === 'TIMEOUT' ? 'CONTINUATION_TIMEOUT' : 'CONTINUATION_FAILED',
+          code === 'CURSOR_REGION_RESTRICTED' ? failure.message + '工具结果已提交，未重复执行。' :
           code === 'INVALID_ARGUMENTS' ? '工具参数纠正后仍无效（INVALID_ARGUMENTS）。已完成工具未重复执行，可发送新消息继续。' :
             'Cursor continuation failed (' + detail + '); tool results were already submitted. Continue from saved history; completed tools were not replayed.',
           facts, code, meta);
@@ -823,6 +855,10 @@ export class CursorTransport {
         else {
           session.controller.abort();
           await this.settleSession(session, { timeoutMs: 5000 });
+        }
+        const remaining = session.bridge.stats.fileWrites?.remaining;
+        if (done && remaining && request.sessionId && !request.purpose && this.isCurrentEpoch(session)) {
+          this.onPath(request.sessionId, '文件待核对 · 仍有 ' + remaining + ' 处模块标记未确认替换，请检查文件后再交付。');
         }
       }
     }

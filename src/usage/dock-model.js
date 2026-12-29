@@ -13,6 +13,9 @@ export function selectDockQuotas(meters, model) {
 
 export function summarizeCheckpoint(checkpoint) {
   const text = typeof checkpoint === 'string' ? checkpoint.trim() : '';
+  if (text.startsWith('文件待核对 · ')) {
+    return { short: '文件待核对', detail: text, tone: 'error', icon: 'warning' };
+  }
   if (!text || text === '等待本轮请求') {
     return { short: '检查点', detail: '等待本轮请求', tone: 'normal', icon: 'checkpoint' };
   }

@@ -2,6 +2,26 @@
 
 All notable changes to `dsh-cursor-integration` are documented in this file.
 
+## [0.2.5] — 2026-12-29 — Large File Recovery, Request Diagnostics & Performance
+
+- Guide large file creation through sequential section edits. Track confirmed writes, prompt for inspection before recovery and flag unresolved section markers. Record progress and elapsed time without logging file paths or contents.
+- Compute the prefix and full history hashes in one pass on synchronous tool continuation. Recompute the full digest after asynchronous recovery.
+- Skip checkpoint probes when the uncompacted SDK token count already determines the meter result. Skip unchanged local usage cache writes while refreshing daily and billing totals.
+- Record per-turn latency for adapter preparation, session acquisition, SDK loading, Agent creation or resume, send preparation, first Run and first visible content. Keep initial Run timing across retries.
+- Show explicit model-provider region restrictions in chat as `CURSOR_REGION_RESTRICTED`. Skip retries, account failover and checkpoint rebuilds for these refusals.
+- Reserved tool continuations during image loading and rechecked ownership before recovery. Failed preflight checks preserve the original handoff for retry.
+- Restricted model index caching to immutable account pool snapshots so edits to caller-owned catalogs immediately affect model selection and context limits.
+
+## [0.2.4] — 2026-12-28 — Local Test Build
+
+- Reduced `src/client.js` bundle size by **80.9%** (`865.8 KB` → `165.0 KB`, gzip `49.6 KB`) by switching `src/usage/remote.js` to tree-shaken standard Zod named imports and enabling `esbuild` `minify: true, charset: 'utf8'`.
+- Added lazy image hydration with bounded concurrency (`prepareImagePrompt` in `src/images.js`, single-request Base64 deduplication, `concurrency = 4`): skips re-reading historical images on `native_reuse`, `native_checkpoint_resume`, and `native_tool_continuation`, while automatically hydrating all historical images on any `semantic_rebuild` fallback.
+- Eliminated redundant per-step hot-path work: request-scoped lazy `estimateRequestTokens()`, single-pass `NativeBridge.results()` indexing with prevalidated batch reuse in `resume()`, `bridgeIdentity`/`stableHistory` deduplication in `transport.continue()`, request-scoped `historyHasher` sharing across probe and `acquire()`, and prebuilt `NativeBridge.isAllowedToolName()` tool-name index.
+- Added `WeakMap`-backed static catalog normalization caching in `src/adapter.js` while keeping `transport.catalog()` external return values mutable and all dynamic `pool.js` route/quota/cooldown checks live.
+- Added per-account usage route memory in `src/usage/account.js` (periodic direct re-probe, no duplicate alternate-route retries on HTTP 401/403/429, reset on key change) and bounded concurrency (`concurrency = 4`) in `src/usage/local.js`.
+- Hardened `createToolValidator` (`src/validation.js`) by compiling detached schema clones (fixing stale Ajv validators on in-place schema mutation) and replacing full cache clears with LRU eviction + `ajv.removeSchema()`.
+- Reused `RuntimeSession` watchdog timers via `Timeout.refresh()` (preserving pending-tool and reconnect pause/resume) and added allowlisted `checkpointVerifyMs`, `checkpointBeginTurnMs`, and `checkpoint_seal` timing telemetry.
+
 ## [0.2.3] — 2026-12-04 — Retry Budget Hardening, Per-Turn Bridge Stats Reset & HTTP/2 Trailer Diagnostics
 
 - Reset `NativeBridge` per-turn `stats` (`dispatched`, `deduped`, `validationErrors`, `validationByRule`, `bridgeLatencyMs`) inside `beginRun()`, preventing stale tool-dispatch counts from earlier `native_reuse` turns from breaking `seal()` (`expectedHadTools`) or blocking zero-side-effect `AgentNotFoundError` (`NATIVE_REUSE_UNAVAILABLE`) recovery.

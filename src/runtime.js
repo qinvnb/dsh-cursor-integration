@@ -17,6 +17,7 @@ import {
 } from './request-context.js';
 import { sdkCreateDiagnostic, describeNetworkFailure, describeRunFailure, isAgentNotFound } from './network.js';
 import { extractSingleCallContextTokens, normalizeSdkUsage } from './usage/normalize.js';
+import { createFileProgress } from './file-progress.js';
 
 function isBridgeCustomTool(toolCall, customTools) {
   if (!toolCall || typeof toolCall !== 'object') return false;
@@ -133,6 +134,7 @@ export class RuntimeSession {
     this.emit({ type: 'path', label: text });
   }
   emit(event) {
+    if (event.type === 'tool-call' || event.type === 'validation-error') this.fileProgress?.onBridge(event);
     if (event.type === 'tool-call') {
       this.resetRetryBudget();
       this.activity();
@@ -188,14 +190,24 @@ export class RuntimeSession {
     catch { this.emit({ type: 'usage-unavailable' }); }
   }
   activity() {
-    clearTimeout(this.watchdog);
-    this.watchdog = undefined;
     // DSH owns tool execution and its cancellation; SDK reconnect owns its own retry budget.
-    if (this.closed || this.controller.signal.aborted || this.bridge.pending.size || this.reconnecting) return;
+    if (this.closed || this.controller.signal.aborted || this.bridge.pending.size || this.reconnecting) {
+      clearTimeout(this.watchdog);
+      this.watchdog = undefined;
+      return;
+    }
+    const timeoutMs = this.transport.timeoutMs;
+    if (this.watchdog && this.watchdogDelay === timeoutMs && typeof this.watchdog.refresh === 'function') {
+      this.watchdog.refresh();
+      return;
+    }
+    clearTimeout(this.watchdog);
+    this.watchdogDelay = timeoutMs;
     this.watchdog = setTimeout(() => {
+      this.watchdog = undefined;
       this.timedOut = true;
       this.controller.abort();
-    }, this.transport.timeoutMs);
+    }, timeoutMs);
   }
   pauseRetryWindow() {
     clearTimeout(this.retryBudgetTimer);
@@ -238,6 +250,7 @@ export class RuntimeSession {
     } else {
       this.lastRetryAttempt++;
     }
+    this.fileProgress?.onRetry();
     this.consecutiveRetries++;
     if (this.sawStreamOutputSinceProgress) {
       this.noProgressStreamRetries++;
@@ -285,6 +298,7 @@ export class RuntimeSession {
   }
   onSdkDelta(update, diagnostics) {
     if (this.closed || this.controller.signal.aborted || !update || typeof update !== 'object') return;
+    this.fileProgress?.onDelta(update, diagnostics);
     if (update.type === 'model-call-completed') {
       const ctxUsage = extractSingleCallContextTokens(update.usage);
       if (ctxUsage) {
@@ -454,6 +468,7 @@ export class RuntimeSession {
       remote: isRemoteContext(this.request.system, this.request.messages),
       hasImages: suffixImages.length > 0,
       append: true,
+      fileRecovery: this.request.fileRecovery,
       previousRuntimeContext: this.bridge.runtimeContext.size ? this.bridge.runtimeContext : undefined,
     });
     return suffixImages.length ? { text, images: suffixImages } : text;
@@ -506,10 +521,10 @@ export class RuntimeSession {
       this.checkpoint = this.saved.metadata;
     } else await this.allocate();
     this.assertCurrentRequest();
-    let start = performance.now();
-    const sdk = await bounded(this.transport.loadSDK, this.options());
+    let start = performance.now(), sdk;
+    try { sdk = await bounded(this.transport.loadSDK, this.options()); }
+    finally { timing('sdkLoadMs', start); }
     this.assertCurrentRequest();
-    timing('sdkLoadMs', start);
     start = performance.now();
     if (this.saved) {
       this.path('正在恢复检查点');
@@ -530,26 +545,36 @@ export class RuntimeSession {
         if (this.request.requireNativeReuse) {
           throw new ProviderError('NATIVE_REUSE_UNAVAILABLE', this.reason, [this.reasonCode]);
         }
+        await this.request.resolveAllImages?.(this.controller.signal);
+        this.assertCurrentRequest();
         this.request.checkSemanticRebuildBudget?.(this.reasonCode);
         await this.allocate();
       };
       try {
         await this.openStoreFor(this.directory, sdk);
+        const verifyStart = performance.now();
         const resumeCheck = await this.verifyCheckpoint(this.saved.agentId, this.saved.metadata?.verified);
+        timing('checkpointVerifyMs', verifyStart);
         if (!resumeCheck.ok) {
           await rejectSavedCheckpoint('检查点完整性校验未通过', 'checkpoint_unverified', `checkpoint_unverified:${resumeCheck.reason}`);
         } else {
-          await this.boundedAgentAcquire(() => sdk.Agent.resume(this.saved.agentId, this.sdkOptions(sdk, diagnostics)));
+          const resumeStart = performance.now();
+          try { await this.boundedAgentAcquire(() => sdk.Agent.resume(this.saved.agentId, this.sdkOptions(sdk, diagnostics))); }
+          finally { timing('agentResumeMs', resumeStart); }
         }
       } catch (error) {
         if (this.controller.signal.aborted || error instanceof ProviderError) {
-          if (error instanceof ProviderError && ['ACCOUNT_ROUTE_CHANGED', 'CURSOR_RATE_LIMITED', 'MISSING_CREDENTIAL', 'NATIVE_REUSE_UNAVAILABLE'].includes(error.code)) throw error;
+          if (error instanceof ProviderError && ['ACCOUNT_ROUTE_CHANGED', 'CURSOR_RATE_LIMITED', 'CURSOR_REGION_RESTRICTED', 'MISSING_CREDENTIAL', 'NATIVE_REUSE_UNAVAILABLE'].includes(error.code)) throw error;
           this.checkpoint = undefined;
           this.verifiedCheckpoint = undefined;
           throw error;
         }
         const facts = sdkCreateDiagnostic(error);
         const classified = describeRunFailure(error, 'error');
+        if (classified.code === 'CURSOR_REGION_RESTRICTED') {
+          this.path('当前地区不支持所选模型，检查点已保留');
+          throw classified;
+        }
         if (classified.code === 'CURSOR_AUTH_FAILED') {
           this.path('恢复认证失败，检查点已保留');
           throw new ProviderError('CURSOR_AUTH_FAILED', 'Cursor Agent.resume failed (' + facts.join(', ') + ')', classified.facts, undefined, classified.meta);
@@ -593,18 +618,22 @@ export class RuntimeSession {
     this.recoveryMode = rebuilding ? 'semantic_rebuild' : 'fresh';
     this.path(rebuilding ? '正在重建 · ' + this.reason : '正在新建会话');
     await this.openStoreFor(this.directory, sdk);
+    const createStart = performance.now();
     try {
       await this.boundedAgentAcquire(() => sdk.Agent.create(this.sdkOptions(sdk, diagnostics)));
     } catch (error) {
       if (error instanceof ProviderError || this.controller.signal.aborted) throw error;
       const facts = sdkCreateDiagnostic(error);
       const classified = describeRunFailure(error, 'error');
+      if (classified.code === 'CURSOR_REGION_RESTRICTED') throw classified;
       const code = classified.code !== 'SDK_RUN_FAILED' ? classified.code : 'CURSOR_SDK_ERROR';
       this.path((rebuilding ? '重建失败 · ' : '新建失败 · ') + facts.join(', '));
       throw Object.assign(
         new ProviderError(code, 'Cursor Agent.create failed (' + facts.join(', ') + ')', classified.facts, undefined, classified.meta),
         { cause: error },
       );
+    } finally {
+      timing('agentCreateMs', createStart);
     }
     this.lastSentModel = structuredClone(this.request.model);
     this.lastSentToolsFingerprint = JSON.stringify(this.request.tools ?? []);
@@ -640,15 +669,20 @@ export class RuntimeSession {
     clearTimeout(this.handoffTimer);
     this.handoffTimer = undefined;
     if (epoch !== undefined) this.epoch = epoch;
+    const verifyStart = performance.now();
     const idleCheck = await this.verifyCheckpoint(this.agent?.agentId, this.verifiedCheckpoint, request.signal);
+    const checkpointVerifyMs = Math.round(performance.now() - verifyStart);
     if (!idleCheck.ok) {
       this.checkpoint = undefined;
       this.verifiedCheckpoint = undefined;
       throw new ProviderError('NATIVE_REUSE_UNAVAILABLE', 'Idle checkpoint failed verification', ['idle_checkpoint_unverified', idleCheck.reason]);
     }
+    let checkpointBeginTurnMs;
     if (this.marker) {
       try {
+        const beginStart = performance.now();
         await beginTurn(this.directory, this.marker);
+        checkpointBeginTurnMs = Math.round(performance.now() - beginStart);
         this.marker = undefined;
       } catch (error) {
         this.marker = undefined;
@@ -694,6 +728,10 @@ export class RuntimeSession {
     this.reasonCode = 'native_reuse';
     this.queue = [];
     this.token = undefined;
+    this.pendingTimings = {
+      checkpointVerifyMs,
+      ...(checkpointBeginTurnMs !== undefined ? { checkpointBeginTurnMs } : {}),
+    };
     this.prompt = this.incremental(suffix);
     this.path('复用当前会话');
     this.launch();
@@ -712,7 +750,8 @@ export class RuntimeSession {
     this.maxBatchSize = 0;
     this.beginStep();
     this.resetRetryBudget(true);
-    this.bridge.beginRun();
+    this.bridge.beginRun(this.request.filePlan);
+    this.fileProgress = createFileProgress(this.bridge);
     const diagnostics = this.transport.requestDiagnostics;
     const produce = turn => this.transport.networkScope(() => this.produce(turn));
     const hooks = { onRetry: count => this.onSdkRetry(count), onResponseHeaders: (http, grpc) => this.onSdkResponseHeaders(http, grpc) };
@@ -721,6 +760,7 @@ export class RuntimeSession {
       ? diagnostics.run(this.sessionId, this.transport.networkRoute, produce, this.transport.agentHttpProtocol, hooks, meta)
       : produce()).finally(() => {
       clearTimeout(this.watchdog);
+      this.watchdog = undefined;
       this.resetRetryBudget();
       this.detach?.();
     });
@@ -729,6 +769,7 @@ export class RuntimeSession {
   }
   buildSendOptions(diagnostics) {
     const overrides = this.pendingSendOverrides;
+    const fileProgress = this.fileProgress;
     this.pendingSendOverrides = undefined;
     const local = {
       ...(this.bridge.tools.length || overrides?.updatedTools ? { customTools: this.bridge.customTools } : {}),
@@ -737,7 +778,9 @@ export class RuntimeSession {
     };
     return {
       ...(overrides?.updatedModel ? { model: this.request.model } : {}),
-      onDelta: ({ update }) => this.onSdkDelta(update, diagnostics),
+      onDelta: ({ update }) => {
+        if (fileProgress === this.fileProgress) this.onSdkDelta(update, diagnostics);
+      },
       local,
     };
   }
@@ -757,6 +800,13 @@ export class RuntimeSession {
       const ms = Math.round(performance.now() - since);
       timings[stage] = ms; this.emit({ type: 'timing', stage, ms });
     };
+    if (this.pendingTimings) {
+      for (const [stage, ms] of Object.entries(this.pendingTimings)) {
+        timings[stage] = ms;
+        this.emit({ type: 'timing', stage, ms });
+      }
+      this.pendingTimings = undefined;
+    }
     const meta = this.request.diagnosticsMeta;
     if (meta?.accountSwitch) diagnostics?.accountSwitch?.(meta.accountSwitch);
     for (const deg of meta?.degradations ?? []) diagnostics?.degradation?.(deg);
@@ -764,7 +814,9 @@ export class RuntimeSession {
     try {
       wasExistingAgent = Boolean(this.agent);
       const reuseOverrides = this.pendingSendOverrides;
-      await this.connect(timing, diagnostics);
+      try { await this.connect(timing, diagnostics); }
+      finally { timing('connectMs', start); }
+      const prepareStart = performance.now();
       if (wasExistingAgent) {
         diagnostics?.lifecycle?.({
           action: 'reuse',
@@ -790,11 +842,13 @@ export class RuntimeSession {
       const prompt = this.prompt ?? (typeof this.request.prompt === 'function' ? this.request.prompt() : this.request.prompt);
       this.lastTurnPromptText = typeof prompt === 'string' ? prompt : (typeof prompt?.text === 'string' ? prompt.text : '');
       const sendOptions = this.buildSendOptions(diagnostics);
-      let stage = performance.now();
+      timing('prepareSendMs', prepareStart);
+      const stage = performance.now();
       phase = 'send';
       this.waitingRun = undefined;
       this.sending = Promise.resolve().then(() => {
         this.assertCurrentRequest();
+        diagnostics?.sendStart?.();
         return this.agent.send(prompt, sendOptions);
       });
       void this.sending.catch(() => {});
@@ -830,17 +884,14 @@ export class RuntimeSession {
         if (!firstText && hasText) { firstText = true; timing('firstTextMs', start); }
         if (!content && visible) {
           content = true; timing('firstContentMs', start);
-          diagnostics?.record?.('first_content', { ms: timings.firstContentMs });
+          diagnostics?.firstContent?.(timings.firstContentMs);
         }
         const kind = ['assistant', 'thinking', 'usage', 'tool_call', 'system', 'status', 'user', 'summary'].includes(event.type) ? event.type : 'other';
         counts[kind] = (counts[kind] ?? 0) + 1;
         const names = event.type === 'tool_call' ? [event.name] : event.type === 'assistant'
           ? event.message.content.filter(part => part.type === 'tool_use').map(part => part.name) : [];
         for (const name of names) {
-          const allowed = this.bridge.tools.length && typeof name === 'string' &&
-            (name === 'mcp' || Object.keys(this.bridge.customTools).some(alias =>
-              name === alias || name === 'custom-user-tools-' + alias || name.endsWith('__' + alias)));
-          if (!allowed) throw new ProviderError('NATIVE_TOOL_BLOCKED', 'SDK requested an unregistered native tool channel');
+          if (!this.bridge.isAllowedToolName(name)) throw new ProviderError('NATIVE_TOOL_BLOCKED', 'SDK requested an unregistered native tool channel');
         }
         if (event.type === 'thinking') this.emit({ type: 'reasoning', text: event.text });
         if (event.type === 'tool_call') finalSdkText = '';
@@ -877,6 +928,8 @@ export class RuntimeSession {
       this.lastTurnStreamText = finalSdkText;
       this.completed = true;
       diagnostics?.result('finished', phase, run, result, undefined, undefined, {
+        timings,
+        fileProgress: turnSummary.fileProgress,
         sdkPromptTokens: this.lastModelCallContext?.promptTokens,
         modelCallCount: this.modelCallCount,
         sdkSummaries: this.sdkSummaryCount,
@@ -890,7 +943,8 @@ export class RuntimeSession {
         this.reportUsage(run.usage);
       }
       const failStatus = this.retryBudgetExceeded ? 'error' : this.controller.signal.aborted ? 'cancelled' : 'error';
-      this.emit({ type: 'diagnostic', summary: this.buildTurnSummary(counts, timings, start, failStatus) });
+      const failedSummary = this.buildTurnSummary(counts, timings, start, failStatus);
+      this.emit({ type: 'diagnostic', summary: failedSummary });
       const zeroSideEffects = !emittedVisibleContent && !reported &&
         this.modelCallCount === 0 &&
         this.bridge.stats.dispatched === 0 &&
@@ -908,6 +962,8 @@ export class RuntimeSession {
           : this.timedOut ? new ProviderError('TIMEOUT', 'Cursor call timed out') :
             describeNetworkFailure(error, 'Cursor model request') ?? error;
       diagnostics?.result(this.retryBudgetExceeded ? 'error' : this.timedOut ? 'timeout' : this.controller.signal.aborted ? 'cancelled' : 'error', phase, run, result, failure, error, {
+        timings,
+        fileProgress: failedSummary.fileProgress,
         sdkPromptTokens: this.lastModelCallContext?.promptTokens,
         modelCallCount: this.modelCallCount,
         sdkSummaries: this.sdkSummaryCount,
@@ -921,6 +977,7 @@ export class RuntimeSession {
       this.activeRun = undefined;
       this.activeStream = undefined;
       clearTimeout(this.watchdog);
+      this.watchdog = undefined;
       this.resetRetryBudget();
       this.ended = true;
       this.reconnecting = false;
@@ -942,8 +999,10 @@ export class RuntimeSession {
   }
   buildTurnSummary(counts, timings, start, rawStatus) {
     const status = ['finished', 'cancelled', 'error'].includes(rawStatus) ? rawStatus : 'unknown';
+    const fileProgress = this.fileProgress?.snapshot();
     return {
       status,
+      ...(fileProgress ? { fileProgress } : {}),
       eventCounts: counts,
       timings: { ...timings, runWallMs: Math.round(performance.now() - start) },
       ...(this.stepModelCallCount > 0 || this.stepLastModelCallContext || this.stepSdkSummaryCount > 0 ? {
@@ -969,6 +1028,7 @@ export class RuntimeSession {
       this.verifiedCheckpoint = undefined;
       return { verified: false, reason: 'session_not_sealable' };
     }
+    const sealStart = performance.now();
     const check = await verifyCommittedCheckpoint(this.store, {
       agentId: this.agent.agentId,
       runId: this.lastTurnRunId,
@@ -979,10 +1039,14 @@ export class RuntimeSession {
       expectedHadTools: this.bridge.stats.dispatched > 0,
       sdkSummarized: this.lastTurnHadSdkSummary,
     });
+    const verifyMs = Math.round(performance.now() - sealStart);
     if (this.disposing || this.controller.signal.aborted || !this.isCurrentEpoch()) {
       return { verified: false, reason: 'session_not_sealable' };
     }
     if (!check.ok) {
+      const ms = Math.round(performance.now() - sealStart);
+      this.lastSealTiming = { ms, verifyMs, verified: false, reason: check.reason };
+      this.lastDiagnostics?.checkpointSeal?.(this.lastSealTiming);
       this.checkpoint = undefined;
       this.verifiedCheckpoint = undefined;
       this.lastDiagnostics?.degradation?.({
@@ -995,7 +1059,12 @@ export class RuntimeSession {
     this.committedLength = committed.length;
     this.committed = fingerprint;
     this.verifiedCheckpoint = check.proof;
-    if (!this.persistent) return { verified: true, proof: check.proof };
+    if (!this.persistent) {
+      const ms = Math.round(performance.now() - sealStart);
+      this.lastSealTiming = { ms, verifyMs, verified: true };
+      this.lastDiagnostics?.checkpointSeal?.(this.lastSealTiming);
+      return { verified: true, proof: check.proof };
+    }
     this.checkpoint = {
       storeVersion: CHECKPOINT_STORE_VERSION,
       verified: check.proof,
@@ -1012,14 +1081,19 @@ export class RuntimeSession {
       committed: fingerprint,
       ...(this.sdkSummarized ? { sdkSummarized: true } : {}),
     };
+    const markerStart = performance.now();
     this.marker = await finishTurn(this.directory, this.checkpoint).catch(() => undefined);
+    const markerMs = Math.round(performance.now() - markerStart);
+    const ms = Math.round(performance.now() - sealStart);
+    this.lastSealTiming = { ms, verifyMs, markerMs, verified: true };
+    this.lastDiagnostics?.checkpointSeal?.(this.lastSealTiming);
     return { verified: true, proof: check.proof };
   }
   async dispose() {
     if (this.disposing) return this.disposing;
     const expired = Promise.withResolvers();
     const retirement = (async () => {
-      clearTimeout(this.watchdog); clearTimeout(this.idleTimer); clearTimeout(this.recoveryTimer); clearTimeout(this.handoffTimer);
+      clearTimeout(this.watchdog); this.watchdog = undefined; clearTimeout(this.idleTimer); clearTimeout(this.recoveryTimer); clearTimeout(this.handoffTimer);
       this.handoffTimer = undefined;
       this.resetRetryBudget();
       this.bridge.close();

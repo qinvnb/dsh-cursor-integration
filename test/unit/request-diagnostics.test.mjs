@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { channel } from 'node:diagnostics_channel';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readdir, readFile, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import http2 from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import { duplexPair } from 'node:stream';
 import { test } from 'node:test';
 import { createRequestDiagnostics } from '../../src/request-diagnostics.js';
 import { CursorTransport } from '../../src/transport.js';
+import { wrapMockSdk } from '../helpers/sdk-checkpoint-fixture.mjs';
 
 const initial = 'c491ebed-0c7c-4bcd-9ac6-abcb18d1c9a1';
 const retry = 'd5347cd8-082e-4980-8ba2-a2ae2b44aab6';
@@ -122,6 +123,118 @@ test('records a failed SDK send while preserving the original failure', async t 
   const rows = raw.trim().split('\n').map(JSON.parse);
   assert.equal(rows.at(-1).phase, 'send');
   assert.deepEqual(rows.at(-1).facts, ['RateLimitError', 'HTTP 429']);
+  const { timings } = rows.at(-1);
+  assert.ok(timings.sendFailedAfterMs >= 0 && timings.agentCreateMs >= 0);
+  assert.equal(timings.sdkSendMs, undefined);
+  assert.equal(timings.firstRunMs, undefined);
+  assert.equal(timings.runToContentMs, undefined);
+});
+
+test('measures the first Run from send invocation across SDK retries, independently of SDK send resolution', async t => {
+  const { directory, diagnostics } = await fixture(t);
+  let now = 2000;
+  t.mock.method(performance, 'now', () => now);
+  const startRequest = path => {
+    const request = { protocol: 'https:', path, getHeader: name => name === 'host' ? 'api2.cursor.sh' : undefined, once() {} };
+    channel('http.client.request.created').publish({ request });
+  };
+  await diagnostics.run('private-session', 'direct', async turn => {
+    now += 2100;
+    turn.sendStart();
+    startRequest('/aiserver.v1.BidiService/BidiAppend');
+    startRequest(endpoint + 'Poll');
+    now += 3150;
+    startRequest(endpoint + 'SSE');
+    now += 2000;
+    startRequest(endpoint);
+    now += 350;
+    turn.firstContent(7600);
+    now += 400;
+    turn.result('finished', 'wait', {}, { status: 'finished' }, undefined, undefined, {
+      timings: { sdkSendMs: 4100, sdkLoadMs: -1, firstTextMs: 'private', turnMs: 99999, secret: 22 },
+    });
+  }, 'http1', undefined, { attemptStarted: 250, adapterReadyAt: 750 });
+  await diagnostics.close();
+  const raw = await readFile(join(directory, file), 'utf8');
+  assert.doesNotMatch(raw, /private|secret|adapterReadyAt|attemptStarted/);
+  const rows = raw.trim().split('\n').map(JSON.parse);
+  assert.equal(rows[0].adapterMs, 500);
+  assert.equal(rows[0].acquireMs, 1250);
+  const runs = rows.filter(r => r.event === 'request_start' && r.firstRunMs !== undefined);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].operation, 'run_sse');
+  assert.equal(runs[0].sendToRunMs, 3150);
+  assert.equal(rows.find(r => r.event === 'first_content').runToContentMs, 2350);
+  assert.deepEqual(rows.at(-1).timings, {
+    sendStartMs: 2100, firstRunMs: 5250, sendToRunMs: 3150, runToContentMs: 2350,
+    sdkSendMs: 4100, turnMs: 8000,
+  });
+});
+
+test('turn timing isolates creation, idle reuse and disk resume without carrying over a previous request', async t => {
+  const { directory, diagnostics } = await fixture(t);
+  const agent = agentId => ({
+    agentId,
+    async send() {
+      if (publishRun) {
+        const stream = new EventEmitter();
+        channel('http2.client.stream.created').publish({
+          stream, headers: { ':authority': 'api2.cursor.sh', ':path': endpoint },
+        });
+        stream.emit('close');
+      }
+      return {
+        async *stream() { yield { type: 'assistant', message: { content: [{ type: 'text', text: 'private-reply' }] } }; },
+        wait: async () => ({ status: 'finished', result: 'private-reply' }),
+      };
+    },
+    async [Symbol.asyncDispose]() {},
+  });
+  let publishRun = true;
+  const sdk = wrapMockSdk({ Agent: { create: async () => agent('a1'), resume: async id => agent(id) } });
+  const root = await mkdtemp(join(tmpdir(), 'cursor-latency-checkpoints-'));
+  const transport = new CursorTransport({ requestDiagnostics: diagnostics, checkpointRoot: root, loadSDK: async () => sdk });
+  const messages = [];
+  const sessionId = 'private-session';
+  const message = (role, text) => ({ role, content: [{ type: 'text', text }] });
+  async function send() {
+    messages.push(message('user', 'private-prompt'));
+    const req = { apiKey: 'private-key', sessionId, model: { id: 'mock' }, messages: [...messages], prompt: 'private-prompt' };
+    for await (const event of transport.stream(req)) void event;
+    messages.push(message('assistant', 'private-reply'));
+  }
+  try {
+    await send();
+    publishRun = false;
+    await send();
+    assert.equal(await transport.releaseIdleSession(sessionId), true);
+    publishRun = true;
+    await send();
+  } finally {
+    await transport.close();
+    await diagnostics.close();
+    await rm(root, { recursive: true, force: true });
+  }
+  const raw = await readFile(join(directory, file), 'utf8');
+  assert.doesNotMatch(raw, /private/);
+  const rows = raw.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.filter(r => r.event === 'session_lifecycle').map(r => r.recoveryMode),
+    ['fresh', 'native_reuse', 'native_checkpoint_resume']);
+  const results = rows.filter(r => r.event === 'turn_result').map(r => r.timings);
+  assert.equal(results.length, 3);
+  for (const timings of results) {
+    for (const name of ['connectMs', 'prepareSendMs', 'sendStartMs', 'sdkSendMs', 'firstSDKEventMs', 'firstContentMs', 'turnMs']) {
+      assert.ok(Number.isSafeInteger(timings[name]) && timings[name] >= 0, name);
+    }
+  }
+  const [fresh, reuse, resume] = results;
+  assert.ok(fresh.sdkLoadMs >= 0 && fresh.agentCreateMs >= 0 && fresh.runToContentMs >= 0);
+  assert.ok(reuse.checkpointVerifyMs >= 0 && reuse.checkpointBeginTurnMs >= 0);
+  assert.equal(reuse.agentCreateMs, undefined);
+  assert.equal(reuse.firstRunMs, undefined);
+  assert.equal(reuse.runToContentMs, undefined);
+  assert.ok(resume.agentResumeMs >= 0 && resume.checkpointVerifyMs >= 0 && resume.sendToRunMs >= 0);
+  assert.equal(resume.agentCreateMs, undefined);
 });
 
 test('rotates diagnostics and a write failure does not fail the action', async t => {

@@ -5,7 +5,7 @@ import { LlmAdapter, LlmError, offloadedImageText } from '@deepseek-ai/dsh-llm';
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate';
 import { createToolValidator } from './validation.js';
 import { CursorTransport } from './transport.js';
-import { catalogMetadata, configuredSelection, defineAdapter, contextChoices } from './adapter.js';
+import { catalogMetadata, configuredSelection, defineAdapter, contextChoices, preparePoolCatalog } from './adapter.js';
 import { ProviderError } from './provider.js';
 import { createCursorProxy } from './proxy.js';
 import { createCursorSdkLoader } from './sdk-transport.js';
@@ -89,7 +89,7 @@ export function apply(ctx, config) {
   });
   const pool = createPool({
     accounts, resolve, loadDefaults, saveDefaults, loadUsageCache, saveUsageCache, interval: () => profile().usageRefreshMinutes ?? 5,
-    catalog: (key, signal) => transport.catalog(key, signal),
+    catalog: async (key, signal) => preparePoolCatalog(await transport.catalog(key, signal)),
     onModelsChanged: () => {
       ctx.emit('llm/adapters-updated');
       ctx.emit('llm/models-updated', 'cursor');
@@ -194,7 +194,8 @@ export function apply(ctx, config) {
   ctx.inject(['settings'], child => child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)));
   const Adapter = defineAdapter({
     LlmAdapter, LlmError, transport, directTransport: direct, profile, credential,
-    routeAccount: pool.route, preferredRoute: checks.preferred, poolModels: pool.models,
+    routeAccount: pool.route, preferredRoute: checks.preferred,
+    poolModels: async signal => preparePoolCatalog(await pool.models(signal)),
     reportAccountFailure: pool.reportFailure, failoverAccount: pool.failover,
     plannedAccount: pool.plannedRef, canonicalModelId: pool.canonicalId,
     validate: createToolValidator(Ajv), attachments: () => ctx.get('attachments'), offloadedImageText,

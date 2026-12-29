@@ -1,13 +1,14 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { estimateMessage, estimateSystemMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate';
 import { ProviderError, findCatalogModel, resolveVariant, summarizeUsage } from './provider.js';
-import { imagePrompt } from './images.js';
+import { prepareImagePrompt } from './images.js';
 import { buildCursorPrompt, compactRuntimeContext, extractSystemPrompt, isRemoteContext, isRuntimeContext } from './request-context.js';
 import { buildCompactionPrompt, compactionMaxPromptChars, estimateCompactionTokens } from './compaction-prompt.js';
 import { getSessionCalibrationFactor } from './context.js';
-import { describeRunFailure } from './network.js';
-import { sessionConfigIdentity } from './native.js';
+import { describeRunFailure, REGION_MESSAGE } from './network.js';
+import { createHistoryHasher, sessionConfigIdentity } from './native.js';
 import { CURSOR_SDK_VERSION } from './sdk-transport.js';
+import { fileRecoveryAdvice, fileToolGuidance, recoverFilePlan } from './file-workflow.js';
 
 function compactionImagePlaceholder(part, offloadedImageText) {
   if (part?.attachment && typeof offloadedImageText === 'function') {
@@ -33,7 +34,7 @@ function projectCompactionMessages(messages, offloadedImageText) {
 }
 
 function estimateRequestTokens(options) {
-  let total = estimateToolsTokens({ tools: options.tools ?? [] });
+  let total = estimateToolsTokens({ tools: fileToolGuidance(options.tools ?? []) });
   for (const message of options.messages ?? []) {
     if (message?.role === 'system') continue;
     try {
@@ -51,6 +52,7 @@ function estimateRequestTokens(options) {
 }
 
 function estimateRenderedInputTokens(prompt, system, tools) {
+  tools = fileToolGuidance(tools);
   const text = typeof prompt === 'string' ? prompt : prompt.text;
   const imageTokens = typeof prompt === 'string' ? 0 : (prompt.images?.length ?? 0) * 256;
   const toolTokens = tools.length
@@ -70,20 +72,23 @@ function parameters(model) {
   return Array.from(grouped.values());
 }
 
-function reasoning(entry) {
-  const definitions = parameters(entry);
+function reasoningFromDefs(definitions) {
   for (const id of ['reasoning_effort', 'effort', 'reasoning', 'thinking']) {
     const definition = definitions.find(p => p.id === id && p.values.length);
     if (definition) return definition;
   }
 }
 
+function reasoning(entry) {
+  return reasoningFromDefs(parameters(entry));
+}
+
 function defaultVariantOf(entry) {
   return (entry?.variants ?? []).find(v => v.isDefault);
 }
 
-export function contextChoices(entry) {
-  const definition = parameters(entry).find(p => p.id === 'context');
+function contextChoicesFromDefs(definitions) {
+  const definition = definitions.find(p => p.id === 'context');
   return (definition?.values ?? []).flatMap(item => {
     const m = /^(\d+(?:\.\d+)?)([km])?$/i.exec(item.value);
     const tokens = m ? Number(m[1]) * ({ k: 1000, m: 1000000 }[m[2]?.toLowerCase()] ?? 1) : NaN;
@@ -91,11 +96,59 @@ export function contextChoices(entry) {
   }).sort((a, b) => a.tokens - b.tokens);
 }
 
+export function contextChoices(entry) {
+  return contextChoicesFromDefs(parameters(entry));
+}
+
+const catalogIndexCache = new WeakMap();
+
+// Only the account pool owns these snapshots and merged catalogs. Other callers
+// can edit their catalogs, including nested variants in a frozen array.
+export function preparePoolCatalog(models) {
+  if (catalogIndexCache.has(models)) return models;
+  const seen = new WeakSet();
+  function freeze(value) {
+    if (!value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+  freeze(models);
+  catalogIndexCache.set(models, { index: undefined });
+  return models;
+}
+
+function getCatalogIndex(models) {
+  if (!Array.isArray(models)) return null;
+  const cached = catalogIndexCache.get(models);
+  if (cached?.index) return cached.index;
+  const normalizedCatalog = new Array(models.length);
+  const byId = new Map();
+  for (let i = 0; i < models.length; i++) {
+    const m = models[i];
+    const defs = parameters(m);
+    const contexts = contextChoicesFromDefs(defs);
+    const reasoningDef = reasoningFromDefs(defs);
+    const defaultVariant = defaultVariantOf(m);
+    const fastOption = defs.find(p => p.id === 'fast');
+    const canFast = ['true', 'false'].every(v => fastOption?.values.some(item => item.value === v));
+    const variantParamIds = new Set((m?.variants ?? []).flatMap(v => v.params.map(p => p.id)));
+    normalizedCatalog[i] = {
+      ...m,
+      parameters: defs.map(p => ({ id: p.id, values: p.values.map(v => v.value) })),
+    };
+    byId.set(m.id, { entry: m, defs, contexts, reasoningDef, defaultVariant, canFast, variantParamIds });
+  }
+  const index = { catalog: normalizedCatalog, byId };
+  if (cached) cached.index = index;
+  return index;
+}
+
 export function catalogMetadata(model) {
-  const control = reasoning(model);
+  const defs = parameters(model);
+  const control = reasoningFromDefs(defs);
   const defaultVariant = defaultVariantOf(model);
   const defaultEffort = control ? defaultVariant?.params?.find(p => p.id === control.id)?.value : undefined;
-  const defs = parameters(model);
   const fastDef = defs.find(p => p.id === 'fast');
   const canFast = ['true', 'false'].every(v => fastDef?.values.some(item => item.value === v));
   const hasMaxMode = (model?.variants ?? []).some(v => v.isMaxMode);
@@ -103,7 +156,7 @@ export function catalogMetadata(model) {
   return {
     id: model.id,
     name: model.displayName ?? model.id,
-    maxContext: contextChoices(model).at(-1)?.tokens ?? null,
+    maxContext: contextChoicesFromDefs(defs).at(-1)?.tokens ?? null,
     reasoning: control ? {
       id: control.id,
       ...(defaultEffort ? { defaultEffort } : {}),
@@ -116,19 +169,15 @@ export function catalogMetadata(model) {
 }
 
 export function modelSelection(identifier, models, effort, fast, budget, customParams, explicitMaxMode) {
-  const catalog = models.map(m => ({
-    ...m,
-    parameters: parameters(m).map(p => ({
-      id: p.id,
-      values: p.values.map(v => v.value),
-    })),
-  }));
+  const index = getCatalogIndex(models);
+  const catalog = index ? index.catalog : [];
   const parsed = resolveVariant(identifier, catalog);
-  const entry = models.find(m => m.id === parsed.id);
+  const meta = index?.byId.get(parsed.id);
+  const entry = meta?.entry ?? models.find(m => m.id === parsed.id);
   const explicitParams = parsed.parameters;
   const params = { ...explicitParams };
-  const defs = parameters(entry);
-  const defaultVariant = defaultVariantOf(entry);
+  const defs = meta ? meta.defs : parameters(entry);
+  const defaultVariant = meta ? meta.defaultVariant : defaultVariantOf(entry);
 
   // Apply configured arbitrary default params (without overriding explicit @param assignments).
   if (customParams && typeof customParams === 'object') {
@@ -144,8 +193,7 @@ export function modelSelection(identifier, models, effort, fast, budget, customP
     }
   }
 
-  const fastOption = defs.find(p => p.id === 'fast');
-  const canFast = ['true', 'false'].every(v => fastOption?.values.some(item => item.value === v));
+  const canFast = meta ? meta.canFast : ['true', 'false'].every(v => defs.find(p => p.id === 'fast')?.values.some(item => item.value === v));
   if (fast && !canFast) throw new ProviderError('INVALID_PARAMETER', 'Fast mode is not offered by this model');
   if (canFast) {
     if (fast !== undefined) {
@@ -157,7 +205,7 @@ export function modelSelection(identifier, models, effort, fast, budget, customP
   }
 
   const requestedMaxMode = explicitMaxMode ?? parsed.maxMode;
-  const contexts = contextChoices(entry);
+  const contexts = meta ? meta.contexts : contextChoicesFromDefs(defs);
   if (contexts.length && !Object.hasOwn(explicitParams, 'context') && (budget !== undefined || !params.context)) {
     const nonMaxContexts = requestedMaxMode === false && (entry.variants?.length ?? 0) > 0
       ? contexts.filter(c => entry.variants.some(v => !v.isMaxMode && v.params.some(p => p.id === 'context' && p.value === c.value)))
@@ -169,7 +217,7 @@ export function modelSelection(identifier, models, effort, fast, budget, customP
   }
 
   if (effort !== undefined) {
-    const parameter = reasoning(entry);
+    const parameter = meta ? meta.reasoningDef : reasoningFromDefs(defs);
     if (!parameter) throw new ProviderError('INVALID_PARAMETER', 'Model has no reasoning control');
     if (explicitParams[parameter.id] && explicitParams[parameter.id] !== effort) {
       throw new ProviderError('INVALID_PARAMETER', 'Conflicting reasoning settings');
@@ -178,7 +226,7 @@ export function modelSelection(identifier, models, effort, fast, budget, customP
     resolveVariant(parsed.id + '@' + Object.entries(params).map(([k, v]) => k + '=' + v).join(','), catalog);
   }
 
-  const variantParamIds = new Set((entry.variants ?? []).flatMap(v => v.params.map(p => p.id)));
+  const variantParamIds = meta ? meta.variantParamIds : new Set((entry.variants ?? []).flatMap(v => v.params.map(p => p.id)));
   const relevantParams = Object.entries(params).filter(([key]) => variantParamIds.has(key));
   const compatible = relevantParams.length
     ? (entry.variants ?? []).filter(v =>
@@ -210,9 +258,10 @@ export function configuredSelection(id, models, profile, effort) {
   const custom = configured(profile, id, found?.model.id);
   const budget = custom?.contextWindow ?? profile.contextWindow;
   const selection = modelSelection(id, models, effort, custom?.fast, budget, custom?.params, custom?.maxMode);
-  const entry = models.find(model => model.id === selection.id);
+  const meta = catalogIndexCache.get(models)?.index?.byId.get(selection.id);
+  const entry = meta?.entry ?? models.find(model => model.id === selection.id);
   const context = selection.params.find(parameter => parameter.id === 'context')?.value;
-  const choices = contextChoices(entry);
+  const choices = meta ? meta.contexts : contextChoices(entry);
   const maxCatalogContext = choices.at(-1)?.tokens ?? null;
   const selectedContextTokens = choices.find(choice => choice.value === context)?.tokens;
   const capacity = selectedContextTokens !== undefined && budget !== undefined
@@ -223,6 +272,22 @@ export function configuredSelection(id, models, profile, effort) {
 }
 
 const accountFailureCodes = new Set(['CURSOR_RATE_LIMITED', 'CURSOR_AUTH_FAILED']);
+const fileInterruptionCodes = new Set([
+  'CURSOR_RETRY_EXHAUSTED', 'CURSOR_CONNECTION_STALLED', 'CURSOR_CONNECTION_RESET',
+  'CURSOR_CONNECTION_UNAVAILABLE', 'CURSOR_NETWORK_TIMEOUT', 'TIMEOUT', 'CONTINUATION_TIMEOUT',
+  'CURSOR_SERVICE_FAILED', 'SDK_RUN_FAILED',
+]);
+
+function fileInterruptionHint(code, cause, progress) {
+  if (!progress || !fileInterruptionCodes.has(code === 'CONTINUATION_FAILED' ? cause : code)) return '';
+  const count = progress.confirmed;
+  const confirmed = Number.isSafeInteger(count) && count > 0 ? '本轮 DSH 已确认 ' + count + ' 次写入或编辑成功。' : '';
+  const stage = progress.pending > 0 ? '文件工具参数生成期间请求中断。'
+    : progress.dispatched > progress.confirmed + progress.failed ? '部分文件操作结果尚未确认。'
+    : confirmed ? '文件操作后的模型响应中断。' : '';
+  if (!stage) return '';
+  return stage + confirmed + '继续时请先核对当前文件，按模块补齐缺失内容，避免重复覆盖。';
+}
 const stepOneTransientCodes = new Set([
   'CURSOR_SERVICE_FAILED', 'CURSOR_NETWORK_TIMEOUT', 'CURSOR_CONNECTION_RESET',
   'CURSOR_CONNECTION_UNAVAILABLE', 'CURSOR_CONNECTION_STALLED', 'CURSOR_RESUME_FAILED', 'ACCOUNT_ROUTE_CHANGED',
@@ -256,6 +321,11 @@ const dshCodeMap = {
 };
 
 export function toDshFailure(code, message, causeCode) {
+  // DSH uses the terminal code for both automatic and manual retry eligibility.
+  if (code === 'CURSOR_REGION_RESTRICTED' || (code === 'CONTINUATION_FAILED' && causeCode === 'CURSOR_REGION_RESTRICTED')) {
+    return { code: 'CURSOR_REGION_RESTRICTED', message: REGION_MESSAGE +
+      (code === 'CONTINUATION_FAILED' ? '工具结果已提交，未重复执行。' : '') };
+  }
   let mapped = dshCodeMap[code];
   if (!mapped && code === 'CONTINUATION_FAILED') {
     if (causeCode && nonContinuableContinuationCauses.has(causeCode)) {
@@ -432,21 +502,31 @@ export function defineAdapter(dependencies) {
           directTransport?.assertCurrentEpoch?.(sessionId, sessionEpoch);
         };
         const compactedMessages = compactRuntimeContext(options.messages);
-        const projected = summary
-          ? { images: [], messages: projectCompactionMessages(compactedMessages, offloadedImageText) }
-          : await timed('prepareMs', () => imagePrompt({ ...options, messages: compactedMessages }, {
+        const compactedPreviousIndex = compactedMessages.findLastIndex(m => m.role === 'assistant');
+        const eagerFromIndex = !summary && (continuation || (!auxiliary && options.sessionId && previous?.accountRef))
+          ? Math.max(0, compactedPreviousIndex + 1)
+          : 0;
+        const prepared = summary
+          ? null
+          : await timed('prepareMs', () => prepareImagePrompt({ ...options, messages: compactedMessages }, {
               attachments: attachments(), offloadedImageText,
-            }));
+            }, { eagerFromIndex }));
+        const projected = prepared ?? { images: [], messages: projectCompactionMessages(compactedMessages, offloadedImageText) };
         assertRequestCurrent();
         const requestTools = options.tools ?? [];
-        const messages = projected.messages.map(m => (m.role === 'tool' || m.role === 'user')
-          ? {
-              ...m,
-              content: m.content.map(p =>
-                p.type === 'image' && p.sdkImage ? { ...p, sdkData: projected.images[p.sdkImage - 1] } : p),
-            }
-          : m);
-        const requestEstimatedTokens = auxiliary ? undefined : estimateRequestTokens({ ...options, messages: projected.messages });
+        const messages = prepared ? prepared.transportMessages : projected.messages;
+        const filePlan = !auxiliary && !continuation && recoverFilePlan(messages, requestTools);
+        const historyHasher = !auxiliary ? createHistoryHasher(messages) : undefined;
+        let cachedRequestEstimatedTokens;
+        let hasRequestEstimatedTokens = false;
+        const getRequestEstimatedTokens = () => {
+          if (auxiliary) return undefined;
+          if (!hasRequestEstimatedTokens) {
+            hasRequestEstimatedTokens = true;
+            cachedRequestEstimatedTokens = estimateRequestTokens({ ...options, messages: projected.messages });
+          }
+          return cachedRequestEstimatedTokens;
+        };
         const supportsSelection = catalog => {
           try { configuredSelection(options.model, catalog, profile(), options.reasoningEffort); return true; }
           catch { return false; }
@@ -486,6 +566,7 @@ export function defineAdapter(dependencies) {
                     purpose: options.purpose,
                   }),
                   messages,
+                  ...(historyHasher ? { historyHasher } : {}),
                   images: projected.images,
                   peerTransport: otherPrevChannel,
                   allowExactLength: false,
@@ -581,6 +662,7 @@ export function defineAdapter(dependencies) {
                   messages: projected.messages,
                   system: options.system,
                   includeSystem: !channel.replaceSystemPrompt,
+                  fileRecovery: filePlan ? fileRecoveryAdvice : undefined,
                   hasImages: projected.images.length > 0,
                   remote: isRemoteContext(options.system, projected.messages),
                 });
@@ -594,7 +676,7 @@ export function defineAdapter(dependencies) {
             const checkSemanticRebuildBudget = !auxiliary && capacity > 0
               ? (reasonCode, finalPrompt = prompt(), tools = requestTools) => {
                   const baseEst = tools === requestTools
-                    ? (requestEstimatedTokens ?? 0)
+                    ? (getRequestEstimatedTokens() ?? 0)
                     : (estimateRequestTokens({ ...options, messages: projected.messages, tools }) ?? 0);
                   const factor = Math.max(1.0, getSessionCalibrationFactor(sessionId));
                   const sdkSystem = channel.replaceSystemPrompt && extractSystemPrompt(options.system, projected.messages);
@@ -614,11 +696,18 @@ export function defineAdapter(dependencies) {
                 }
               : undefined;
 
+            if (!channel.lazyPrompt && prepared) {
+              await prepared.resolveAll(options.signal);
+              assertRouteCurrent();
+            }
             const request = {
               apiKey,
               model: selection,
               prompt: channel.lazyPrompt ? prompt : prompt(),
               images: projected.images,
+              ...(prepared ? { resolveAllImages: signal => prepared.resolveAll(signal) } : {}),
+              ...(historyHasher ? { historyHasher } : {}),
+              ...(filePlan ? { fileRecovery: fileRecoveryAdvice, filePlan } : {}),
               signal: options.signal,
               tools: auxiliary ? [] : requestTools,
               validate,
@@ -632,6 +721,8 @@ export function defineAdapter(dependencies) {
               ...(requireNativeReuse ? { requireNativeReuse: true } : {}),
               ...(checkSemanticRebuildBudget ? { checkSemanticRebuildBudget } : {}),
               diagnosticsMeta: {
+                attemptStarted,
+                adapterReadyAt: performance.now(),
                 model: selection.id,
                 reasoningEffort: options.reasoningEffort,
                 maxMode: Boolean(selection.maxMode),
@@ -731,16 +822,19 @@ export function defineAdapter(dependencies) {
             }
             yield* flush();
             if (!content) throw new ProviderError('EMPTY_RESPONSE', 'Cursor returned no content');
-            if (!auxiliary && !continuation && requestEstimatedTokens && diagnostics.sdkContext &&
+            if (!auxiliary && !continuation && diagnostics.sdkContext &&
               Number.isSafeInteger(diagnostics.sdkContext.promptTokens) &&
               diagnostics.sdkContext.promptTokens > 0 &&
               diagnostics.sdkContext.modelCallCount === 1 &&
               !(diagnostics.sdkContext.sdkSummaries > 0) &&
               diagnostics.sdkContext.sdkSummarized !== true) {
-              diagnostics.sdkContext = {
-                ...diagnostics.sdkContext,
-                dshEstimatedTokens: requestEstimatedTokens,
-              };
+              const requestEstimatedTokens = getRequestEstimatedTokens();
+              if (requestEstimatedTokens) {
+                diagnostics.sdkContext = {
+                  ...diagnostics.sdkContext,
+                  dshEstimatedTokens: requestEstimatedTokens,
+                };
+              }
             }
             diagnostics.timings.requestTotalMs = Math.round(performance.now() - attemptStarted);
             break;
@@ -817,6 +911,9 @@ export function defineAdapter(dependencies) {
         const code = options.signal?.aborted ? 'ABORTED' : error instanceof ProviderError ? error.code : 'CURSOR_SDK_ERROR';
         const rawMessage = error instanceof ProviderError ? error.message : 'Cursor SDK request failed; diagnostic values were withheld';
         const mapped = toDshFailure(code, rawMessage, error instanceof ProviderError ? error.causeCode : undefined);
+        const progress = diagnostics.upstream?.fileProgress ?? error?.meta?.fileProgress;
+        const hint = fileInterruptionHint(code, error?.causeCode, progress);
+        if (hint) mapped.message = hint + '\n' + mapped.message;
         if (usage.length) yield { type: 'usage', usage: summarizeUsage(usage).billing };
         yield {
           type: 'finish', replayState: { response: response() },

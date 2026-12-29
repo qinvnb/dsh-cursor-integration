@@ -178,14 +178,28 @@ Saving connection settings reloads the plugin. Wait for the current request to f
 
 To run compression in the background, replace `command-compact` in the Agent Preset with `dsh-cursor-integration/manual-compaction`. Use `/compact` to start and `/compact cancel` to cancel.
 
+### Large files and interrupted writes
+
+When DSH provides both `write` and `edit`, the plugin guides the model to create a small skeleton for a large file, then fill in one section at a time. In HTML, a comment such as `<!-- DSH_PENDING_CHARTS -->` marks a section to replace. Existing files can be edited in place. Small files can still be written in one call. There is no fixed size limit for each section. Repeating `write` overwrites the file.
+
+After an interruption, the plugin looks for confirmed writes in the latest unfinished exchange within the last 128 messages. It asks the model to inspect the actual file before continuing. It never replays writes automatically. A warning appears if the run ends with unresolved section markers. The count comes from tool results. The model still needs to check the file and its syntax using available tools.
+
 ### Local data
 
 The plugin stores session data and logs in `~/.dsh/storages/dsh-cursor-integration/`.
 
 - `request-diagnostics.jsonl` and its rotating backups record account switches, session recovery, tool calls, and reconnects. They omit API keys, full prompts, chat content, and source code.
+- `turn_result.timings` records connection, SDK startup, and response latency in milliseconds. For file calls that take at least 10 seconds to generate, streaming updates can produce a `file_progress` event every 20 seconds, up to 30 events per run. Compare `lastUpdateAgeMs` and `lastGrowthAgeMs` to see if the content is still growing. The counters in `turn_result.fileProgress` omit file paths and content.
 - SQLite checkpoints can contain messages and tool results. Keep the directory private. The plugin cleans up idle checkpoints at startup and every six hours. By default, it keeps up to 32 checkpoints from the past seven days and targets 1 GiB for the SDK state directory.
 
 ## Troubleshooting
+
+<details>
+<summary>The model provider does not support my region</summary>
+
+When Cursor explicitly reports a regional restriction, the plugin displays the reason, logs `CURSOR_REGION_RESTRICTED`, and stops retries and account switching. Choose a model available in your region before sending another message.
+
+</details>
 
 <details>
 <summary>Proxy connection fails or streaming stops</summary>
@@ -214,10 +228,11 @@ Automatic routing blocks requests when no eligible account has included quota or
 
 ## Testing and building
 
-Version 0.2.3 includes 210 unit tests, 65 adversarial regression tests, and 5 checks for the benchmark suite.
+Version 0.2.5 includes 272 unit tests, 61 adversarial regression tests, 4 long-history performance tests, and 5 checks for the benchmark suite.
 
 | Scenario | Regression coverage |
 | --- | --- |
+| Staged edits, interrupted writes, and unresolved markers | [File recovery](test/unit/file-workflow-integration.test.mjs) · [Progress diagnostics](test/unit/file-progress.test.mjs) |
 | Truncated replies, unresolved calls in long tool chains, and missing summary data | [Checkpoint integrity](test/unit/checkpoint-verification.test.mjs) |
 | Account changes, smaller windows, and rerouting after a failed resume | [Request lifecycle](test/adversarial/11-request-lifecycle.test.mjs) |
 | Tool timeouts and delayed SQLite cleanup after cancellation | [Continuation races](test/adversarial/04-continuation-cleanup-races-timeouts.test.mjs) · [Resource cleanup](test/unit/lifecycle-regression.test.mjs) |

@@ -69,10 +69,28 @@ const providerCodes = new Set([
   'CURSOR_CONTEXT_TOO_LONG', 'CONTEXT_WINDOW_EXCEEDED', 'CURSOR_MAX_MODE_REQUIRED',
   'CURSOR_RESUME_FAILED', 'CURSOR_RETRY_EXHAUSTED', 'CURSOR_SDK_ERROR',
   'CURSOR_NETWORK_TIMEOUT', 'CURSOR_CONNECTION_RESET', 'CURSOR_CONNECTION_UNAVAILABLE', 'CURSOR_CONNECTION_STALLED',
-  'CURSOR_CONTENT_POLICY', 'INVALID_ARGUMENTS', 'NATIVE_TOOL_BLOCKED', 'SDK_RUN_FAILED', 'SYSTEM_PROMPT_REJECTED',
+  'CURSOR_CONTENT_POLICY', 'CURSOR_REGION_RESTRICTED', 'INVALID_ARGUMENTS', 'NATIVE_TOOL_BLOCKED', 'SDK_RUN_FAILED', 'SYSTEM_PROMPT_REJECTED',
 ]);
 const safeToken = value => typeof value === 'string' && /^[A-Za-z0-9._:@/<-]{1,96}$/.test(value) ? value : undefined;
 const safeInt = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+function safeFileProgress(stats) {
+  if (!stats || typeof stats !== 'object') return;
+  const out = {};
+  for (const field of ['pending', 'dispatched', 'confirmed', 'failed', 'remaining', 'rejected', 'partialUpdates',
+    'maxGenerationMs', 'lastUpdateAgeMs', 'lastGrowthAgeMs']) {
+    const value = safeInt(stats[field]);
+    if (value !== undefined) out[field] = value;
+  }
+  return out;
+}
+const runtimeStages = [
+  'sdkLoadMs', 'checkpointVerifyMs', 'checkpointBeginTurnMs', 'agentCreateMs', 'agentResumeMs',
+  'sdkCreateMs', 'sdkResumeMs', 'connectMs', 'prepareSendMs', 'sdkSendMs',
+  'firstSDKEventMs', 'firstReasoningMs', 'firstTextMs', 'firstContentMs',
+];
+function elapsed(start, end) {
+  if (Number.isFinite(start) && start >= 0 && start <= end) return safeInt(Math.round(end - start));
+}
 const sessionTag = value => createHash('sha256').update(value).digest('hex').slice(0, 16);
 const accountTag = value => typeof value === 'string' && value ? createHash('sha256').update('acct:' + value).digest('hex').slice(0, 12) : undefined;
 
@@ -159,7 +177,7 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
       }
     };
     exchanges.set(target, record);
-    record('request_start');
+    record('request_start', turn.requestStart(operation, started));
     if (properties.requestId && properties.originalRequestId && properties.requestId !== properties.originalRequestId
         && !turn.retries.has(properties.requestId)) {
       turn.retries.add(properties.requestId);
@@ -238,9 +256,13 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
     return [topic, listener];
   });
 
-  function sanitizeTurnMeta(meta) {
+  function sanitizeTurnMeta(meta, started) {
     if (!meta || typeof meta !== 'object') return {};
     const out = {};
+    if (Number.isFinite(meta.adapterReadyAt) && meta.adapterReadyAt <= started) {
+      out.adapterMs = elapsed(meta.attemptStarted, meta.adapterReadyAt);
+      out.acquireMs = elapsed(meta.adapterReadyAt, started);
+    }
     const model = safeToken(meta.model);
     if (model) out.model = model;
     const effort = safeToken(meta.reasoningEffort);
@@ -260,10 +282,31 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
       if (!active || typeof sessionId !== 'string' || !sessionId) return action();
       const id = randomUUID();
       const session = sessionTag(sessionId);
+      const started = performance.now();
+      const timings = {};
+      let sendAt, firstRunAt;
       const turn = {
         owner, active: true, exchanges: 0, retries: new Set(), onRetry: hooks?.onRetry, onResponseHeaders: hooks?.onResponseHeaders,
         record(event, fields) {
           if (turn.active) enqueue({ turn: id, session, route, event, ...fields });
+        },
+        sendStart() {
+          sendAt = performance.now();
+          timings.sendStartMs = elapsed(started, sendAt);
+          turn.record('send_start', { ms: timings.sendStartMs });
+        },
+        requestStart(operation, at) {
+          // Run can start before agent.send() resolves. Polling, tool responses
+          // and internal retries must never reset the first Run timestamp.
+          if (firstRunAt !== undefined || (operation !== 'run' && operation !== 'run_sse')) return;
+          firstRunAt = at;
+          timings.firstRunMs = elapsed(started, at);
+          timings.sendToRunMs = elapsed(sendAt, at);
+          return { firstRunMs: timings.firstRunMs, sendToRunMs: timings.sendToRunMs };
+        },
+        firstContent(ms) {
+          timings.runToContentMs = elapsed(firstRunAt, performance.now());
+          turn.record('first_content', { ms: safeInt(ms), runToContentMs: timings.runToContentMs });
         },
         proxyFailure(stage, error, status) {
           turn.record('proxy_error', { stage, http: statusCode(status), facts: error && sdkCreateDiagnostic(error) });
@@ -307,11 +350,28 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
             detail: safeToken(fields.detail),
           });
         },
+        fileProgress(stats) {
+          turn.record('file_progress', safeFileProgress(stats));
+        },
         toolBatch(fields = {}) {
           turn.record('tool_batch', {
             count: safeInt(fields.count),
             expected: safeInt(fields.expected),
             coalesceMs: safeInt(fields.coalesceMs),
+          });
+        },
+        checkpointSeal(fields = {}) {
+          if (!active) return;
+          enqueue({
+            turn: id,
+            session,
+            route,
+            event: 'checkpoint_seal',
+            ms: safeInt(fields.ms),
+            verifyMs: safeInt(fields.verifyMs),
+            ...(fields.markerMs !== undefined ? { markerMs: safeInt(fields.markerMs) } : {}),
+            verified: Boolean(fields.verified),
+            ...(fields.reason ? { reason: safeToken(fields.reason) } : {}),
           });
         },
         modelCallUsage(fields = {}) {
@@ -324,6 +384,13 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
           });
         },
         result(status, phase, run, result, error, cause, summary) {
+          const ended = performance.now();
+          timings.turnMs = elapsed(started, ended);
+          for (const stage of runtimeStages) {
+            const ms = safeInt(summary?.timings?.[stage]);
+            if (ms !== undefined) timings[stage] = ms;
+          }
+          if (phase === 'send' && timings.sdkSendMs === undefined) timings.sendFailedAfterMs = elapsed(sendAt, ended);
           const facts = result?.error !== undefined ? sdkCreateDiagnostic(result.error)
             : result && result.status !== 'finished' && status === 'error' ? ['missing_result_error']
             : error instanceof ProviderError && error.facts?.length ? [...error.facts]
@@ -333,6 +400,8 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
             ? summarizeUnrecognizedError(unrecognizedSource)
             : undefined;
           turn.record('turn_result', {
+            timings,
+            fileProgress: safeFileProgress(summary?.fileProgress),
             status, phase, sdkRun: runId(run?.id), sdkRequestId: requestId(run?.requestId),
             resultRequestId: requestId(result?.requestId),
             code: error instanceof ProviderError && providerCodes.has(error.code) ? error.code : undefined,
@@ -347,7 +416,7 @@ export function createRequestDiagnostics({ directory, maxBytes = 1024 * 1024, on
           });
         },
       };
-      turn.record('turn_start', { agentHttpProtocol, ...sanitizeTurnMeta(meta) });
+      turn.record('turn_start', { agentHttpProtocol, ...sanitizeTurnMeta(meta, started) });
       try { return await scope.run(turn, action, turn); }
       finally { turn.active = false; }
     },

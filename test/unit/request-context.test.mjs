@@ -101,6 +101,7 @@ test('adapter sends latest text and images with preserved ownership and reports 
  const events=[];for await(const e of new Adapter().stream({model:'test',messages,system:'This session runs in a Remote SSH workspace.'}))events.push(e);
  assert.equal(request.prompt.images.length,1);assert.match(request.prompt.text,/NEW USER REQUEST/);assert.match(request.prompt.text,/sdkImage/);assert.ok(!request.prompt.text.includes('HOST_ONLY_TOKEN'));
  assert.equal(request.messages.filter(m=>m.source?.kind==='time-context').length,1);
+ assert.ok(request.diagnosticsMeta.adapterReadyAt >= request.diagnosticsMeta.attemptStarted);
  const finish=events.find(e=>e.type==='finish'),timings=finish.replayState.response.attempts[0].timings;
  assert.equal(timings.transport.sdkSendMs,7);assert.ok(timings.catalogMs>=0);assert.ok(!JSON.stringify(finish).includes('PRIVATE_KEY'));
 });

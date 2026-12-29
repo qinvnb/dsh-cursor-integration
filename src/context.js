@@ -629,58 +629,49 @@ export function installCursorContextMeter(meter, estimateToolsTokens, options = 
     const calibratedEstimated = Math.round(estimatedTokens * factor);
     const activeContinuation = willConsumeActiveContinuation(session, hasActiveContinuation);
     const anchor = readSdkPromptAnchor(session, header, { activeContinuation, canonicalModelId });
-    const nativeReusable = anchor
-      ? Boolean(activeContinuation || canReuseNative({
-          session,
-          sessionId: session?.id,
-          accountRef: anchor.accountRef,
-          model: header.config?.model,
-          header,
-          nodes: result.nodes,
-        }))
-      : false;
-
-    const buildUsageResult = () => {
-      const baselineTokens = anchor.promptTokens + anchor.outputTokens;
-      const rawDelta = computeDeltaAfterAnchor(session, anchor, header, result, estimateToolsTokens);
-      const scaledDelta = rawDelta > 0 ? Math.round(rawDelta * factor) : rawDelta;
-      const totalTokens = Math.max(0, baselineTokens + scaledDelta);
-      if (!Number.isSafeInteger(totalTokens) || totalTokens < 0) return null;
-      const usage = Object.freeze({
-        inputTokens: anchor.uncachedInputTokens,
-        outputTokens: anchor.outputTokens,
-        cacheReadTokens: anchor.cacheReadTokens,
-        cacheWriteTokens: anchor.cacheWriteTokens,
-        ...(anchor.reasoningTokens !== undefined ? { reasoningTokens: anchor.reasoningTokens } : {}),
-        totalTokens: baselineTokens,
-      });
-      return Object.freeze({
-        ...result,
-        baseline: Object.freeze({ kind: 'usage', tokens: baselineTokens, usage }),
-        surfaceDeltaTokens: scaledDelta,
-        totalTokens,
-      });
-    };
-
-    if (anchor && nativeReusable) {
-      const measured = buildUsageResult();
-      if (measured) return measured;
-    }
-
-    // When native reuse is unavailable (e.g. account switch or expired checkpoint)
-    // and SDK has NOT auto-summarized since the last DSH compaction, the upcoming
-    // semantic rebuild sends the same uncompacted history; never under-report below
-    // the latest valid SDK prompt anchor.
-    if (anchor && !calibration.hasSdkSummarySinceCompaction) {
-      const measured = buildUsageResult();
-      if (measured && measured.totalTokens >= calibratedEstimated) return measured;
-    }
-
-    return Object.freeze({
+    const estimated = () => Object.freeze({
       ...result,
       baseline: Object.freeze({ kind: 'estimated', tokens: calibratedEstimated }),
       surfaceDeltaTokens: 0,
       totalTokens: calibratedEstimated,
+    });
+    if (!anchor) return estimated();
+
+    const nativeReusable = () => activeContinuation || canReuseNative({
+      session,
+      sessionId: session?.id,
+      accountRef: anchor.accountRef,
+      model: header.config?.model,
+      header,
+      nodes: result.nodes,
+    });
+    // A summarized SDK prompt is valid only for native reuse. Reject it before
+    // scanning the delta when the next request must rebuild the logical history.
+    const summarized = calibration.hasSdkSummarySinceCompaction;
+    if (summarized && !nativeReusable()) return estimated();
+
+    const baselineTokens = anchor.promptTokens + anchor.outputTokens;
+    const rawDelta = computeDeltaAfterAnchor(session, anchor, header, result, estimateToolsTokens);
+    const scaledDelta = rawDelta > 0 ? Math.round(rawDelta * factor) : rawDelta;
+    const totalTokens = Math.max(0, baselineTokens + scaledDelta);
+    if (!Number.isSafeInteger(totalTokens)) return estimated();
+    // An uncompacted anchor already sets the floor for a semantic rebuild.
+    // Only probe checkpoints if reuse could change the selected measurement.
+    if (!summarized && totalTokens < calibratedEstimated && !nativeReusable()) return estimated();
+
+    const usage = Object.freeze({
+      inputTokens: anchor.uncachedInputTokens,
+      outputTokens: anchor.outputTokens,
+      cacheReadTokens: anchor.cacheReadTokens,
+      cacheWriteTokens: anchor.cacheWriteTokens,
+      ...(anchor.reasoningTokens !== undefined ? { reasoningTokens: anchor.reasoningTokens } : {}),
+      totalTokens: baselineTokens,
+    });
+    return Object.freeze({
+      ...result,
+      baseline: Object.freeze({ kind: 'usage', tokens: baselineTokens, usage }),
+      surfaceDeltaTokens: scaledDelta,
+      totalTokens,
     });
   }
   meter.measure = measure;

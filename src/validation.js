@@ -33,20 +33,38 @@ function summarizeIssue(error) {
 }
 
 /** Cache compiled schemas; publish actionable schema constraints, never argument values. */
-export function createToolValidator(Ajv) {
+export function createToolValidator(Ajv, { maxEntries = 256 } = {}) {
   const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
+  const limit = Math.max(1, Number.isSafeInteger(maxEntries) ? maxEntries : 256);
   const validators = new Map();
   const validate = (schema, args) => {
     validate.errors = [];
     const key = JSON.stringify(schema);
-    let validator = validators.get(key);
-    if (!validator) {
-      try { validator = ajv.compile(schema); } catch {
+    if (typeof key !== 'string') {
+      throw new ProviderError('INVALID_TOOL_SCHEMA', 'Native tool schema could not be compiled; no argument values were logged');
+    }
+    let entry = validators.get(key);
+    if (entry) {
+      validators.delete(key);
+      validators.set(key, entry);
+    } else {
+      // Compile from a detached clone so Ajv's internal reference cache cannot
+      // return a stale validator if the caller mutates a schema object in place.
+      const detachedSchema = JSON.parse(key);
+      let fn;
+      try { fn = ajv.compile(detachedSchema); } catch {
         throw new ProviderError('INVALID_TOOL_SCHEMA', 'Native tool schema could not be compiled; no argument values were logged');
       }
-      if (validators.size >= 256) validators.clear();
-      validators.set(key, validator);
+      while (validators.size >= limit) {
+        const oldestKey = validators.keys().next().value;
+        const evicted = validators.get(oldestKey);
+        validators.delete(oldestKey);
+        try { ajv.removeSchema(evicted.schema); } catch {}
+      }
+      entry = { fn, schema: detachedSchema };
+      validators.set(key, entry);
     }
+    const validator = entry.fn;
     const valid = validator(args) === true;
     if (!valid) {
       const seen = new Set();

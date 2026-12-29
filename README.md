@@ -178,14 +178,33 @@ flowchart TD
 
 要启用插件的后台压缩命令，请将 Agent Preset 中的 `command-compact` 替换为 `dsh-cursor-integration/manual-compaction`。输入 `/compact` 开始压缩，输入 `/compact cancel` 取消。
 
+### 大文件写入与恢复
+
+当 DSH 同时提供标准的 `write` 和 `edit` 工具时，插件会引导模型先写出大文件的基本结构，再按功能逐段替换占位注释，例如 `<!-- DSH_PENDING_CHARTS -->`。已有文件优先局部修改。小文件仍可一次写完，没有固定的字节数限制。只有 `write` 时，重复写入会覆盖文件，不能用来追加内容。
+
+中断后，插件从最近 128 条消息内的未完成交互中提取已确认的写入记录，提示模型先通过 DSH 核对当前文件，再补缺失部分。插件不会自动重放写入。若本轮结束时仍有占位注释未确认替换，状态栏会显示“文件待核对”。计数依据工具返回结果，实际内容和语法仍需要模型使用可用工具检查。
+
 ### 本地数据
 
 会话数据和日志保存在 `~/.dsh/storages/dsh-cursor-integration/`。
 
 - `request-diagnostics.jsonl` 及其备份记录账号切换、会话恢复、工具调用和网络重连等事件。日志不包含 API Key、完整提示词、聊天正文或源码。
+- 排查首段内容延迟时，按 `turn` 关联同一轮的记录。以下耗时单位均为毫秒。未观察到的阶段不填值。
+  - `turn_start.adapterMs` 和 `acquireMs` 分别表示本次尝试的插件准备耗时、进入运行时前的会话获取耗时。`session_lifecycle` 记录会话复用方式和原因。
+  - `turn_result.timings` 中的 `connectMs` 包含连接阶段的 SDK 加载（`sdkLoadMs`）、存储准备及实际执行的 Agent 创建（`agentCreateMs`）或恢复（`agentResumeMs`）。`prepareSendMs` 记录连接完成后的提示词与发送选项准备时间。
+  - `sendStartMs` 和 `firstRunMs` 从本轮运行时启动计时。`sendToRunMs` 从调用 `agent.send()` 计到首次观察到 Run 或 RunSSE 请求。`sdkSendMs` 记录等待 `send()` 返回的时间，两者可能重叠。发送失败时可查看 `sendFailedAfterMs`。
+  - `runToContentMs` 从首次 Run 计到第一段思考或正文，包含期间的重试和工具等待。`firstContentMs` 和 `firstTextMs` 分别记录运行时启动到首段可见内容和首段正文的耗时。运行中也可查看 `send_start`、`request_start`、`response_headers` 和 `first_content`。
+- 生成文件工具参数超过 10 秒后，收到流式更新时会记录 `file_progress`，间隔至少 20 秒，每轮最多 30 条。`turn_result.fileProgress` 汇总生成中（`pending`）、已交给 DSH（`dispatched`）、确认成功（`confirmed`）、执行失败（`failed`）和待替换标记（`remaining`）的数量。`lastUpdateAgeMs` 和 `lastGrowthAgeMs` 分别表示距最近工具更新、距最近内容增长的毫秒数。收到重复更新时，内容可能没有增长。这些指标不包含文件路径或正文。
 - SQLite 检查点可能包含对话和工具结果，请勿公开整个目录。插件启动时会清理空闲检查点，之后每 6 小时清理一次。默认保留最近 7 天内的检查点，最多 32 份。SDK 状态目录的目标大小上限为 1 GiB。
 
 ## 常见问题
+
+<details>
+<summary>为什么提示所选模型的服务商不支持当前地区？</summary>
+
+Cursor 明确返回地区限制时，插件会显示该原因，记录 `CURSOR_REGION_RESTRICTED`，并停止自动重试和账号切换。请在模型选择器中切换到当前地区可用的模型，再发送消息。
+
+</details>
 
 <details>
 <summary>代理连接失败或流式输出中断怎么办？</summary>
@@ -214,10 +233,11 @@ flowchart TD
 
 ## 测试与构建
 
-v0.2.3 包含 210 项单元测试、65 项对抗回归测试和 5 项基准测试框架自检。
+v0.2.5 包含 272 项单元测试、61 项对抗回归测试、4 项长历史性能测试和 5 项基准测试框架自检。
 
 | 场景 | 回归用例 |
 | --- | --- |
+| 大文件分段编辑、断线后恢复和未完成标记提示 | [写入与恢复](test/unit/file-workflow-integration.test.mjs) · [进度诊断](test/unit/file-progress.test.mjs) |
 | 回复截断、长工具链中的未完成调用、摘要数据缺失 | [检查点完整性](test/unit/checkpoint-verification.test.mjs) |
 | 账号变更、窗口缩小、恢复失败后重新路由 | [请求生命周期](test/adversarial/11-request-lifecycle.test.mjs) |
 | 工具续接超时、取消后 SQLite 句柄延迟释放 | [续接与并发](test/adversarial/04-continuation-cleanup-races-timeouts.test.mjs) · [资源释放](test/unit/lifecycle-regression.test.mjs) |
@@ -235,7 +255,7 @@ npm pack           # 在本地生成可供 DSH 安装的 .tgz 文件
 
 - `npm test` 依次运行单元测试（`test/unit/`）与对抗回归套件（`test/adversarial/`），使用模拟请求和本地 SQLite 存储，无需消耗模型额度。
 - `npm run build` 使用 `esbuild` 构建浏览器端产物 `src/client.js`。
-- 运行 `node --test test/adversarial/06-long-history-perf-memory.test.mjs` 可查看长历史下的耗时和内存变化。对比结果时请保持机器负载和测试并发度一致。
+- `npm run test:long-history` 单独测量长历史下的耗时和内存变化。完整检查会在其他对抗测试结束后运行这一组，避免并行的 SQLite 测试干扰 50 毫秒的计量预算。对比结果时请保持机器负载一致。
 
 </details>
 

@@ -36,10 +36,11 @@ export function normalizeAccount(payload) {
     periodStart: date(payload.billingCycleStart), periodEnd: date(payload.billingCycleEnd), meters};
 }
 
-export function createAccountReader({credential, proxyUrl, fetchImpl = directFetch, now = Date.now}) {
+export function createAccountReader({credential, proxyUrl, fetchImpl = directFetch, now = Date.now, directProbeIntervalMs = 10 * 60000}) {
   const direct = new Agent();
   const dispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : undefined;
   let cached, pending, auth, stopped = false;
+  let preferredRoute = 'direct', directRetryAt = 0, lastKey;
   const controller = new AbortController();
   const read = async (url, key, post = false) => {
     const send = (route, timeout) => fetchImpl(url, {method: post ? 'POST' : 'GET', redirect: 'error',
@@ -47,22 +48,44 @@ export function createAccountReader({credential, proxyUrl, fetchImpl = directFet
       ...(post ? {body: '{}'} : {}), dispatcher:route,
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)])});
     let response;
-    try {response=await send(direct,6000);} catch(error) {
-      if(controller.signal.aborted || !dispatcher) throw error;
-      response=await send(dispatcher,15000);
+    const preferProxy = Boolean(dispatcher && preferredRoute === 'proxy' && now() < directRetryAt);
+    if (preferProxy) {
+      try {response = await send(dispatcher, 15000);} catch (error) {
+        if (controller.signal.aborted) throw error;
+        response = await send(direct, 6000);
+        preferredRoute = 'direct';
+        directRetryAt = 0;
+      }
+    } else {
+      try {
+        response = await send(direct, 6000);
+        preferredRoute = 'direct';
+        directRetryAt = 0;
+      } catch (error) {
+        if (controller.signal.aborted || !dispatcher) throw error;
+        response = await send(dispatcher, 15000);
+        preferredRoute = 'proxy';
+        directRetryAt = now() + directProbeIntervalMs;
+      }
     }
+    // HTTP errors (including 401/403/429) are checked after route selection so
+    // auth or rate-limit responses never trigger a duplicate alternate-route request.
     if (!response.ok) { await response.body?.cancel?.(); const error = new Error('HTTP_ERROR'); error.status = response.status; throw error; }
     return response.json();
   };
   return {
     async get({force = false} = {}) {
-
       if (pending) return pending;
       if (stopped) return {status: 'error', error: '插件已停止', checkedAt: now(), data: null, fetchedAt: null};
       pending = (async () => {
         try {
           const key = await credential();
           if (!key) throw new Error('NO_CREDENTIAL');
+          if (lastKey !== key) {
+            lastKey = key;
+            preferredRoute = 'direct';
+            directRetryAt = 0;
+          }
           if (!auth || auth.key !== key || auth.expires <= now()) {
             const exchange = await read('https://api2.cursor.sh/auth/exchange_user_api_key', key, true);
             if (typeof exchange.accessToken !== 'string' || !exchange.accessToken) throw new Error('NO_ACCESS_TOKEN');
@@ -82,6 +105,6 @@ export function createAccountReader({credential, proxyUrl, fetchImpl = directFet
       })().finally(() => {pending = undefined;});
       return pending;
     },
-    async close() {stopped = true; controller.abort(); auth = undefined; await Promise.all([direct.destroy(),dispatcher?.destroy()]);},
+    async close() {stopped = true; controller.abort(); auth = undefined; preferredRoute = 'direct'; directRetryAt = 0; lastKey = undefined; await Promise.all([direct.destroy(),dispatcher?.destroy()]);},
   };
 }

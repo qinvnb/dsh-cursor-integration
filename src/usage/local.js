@@ -1,5 +1,6 @@
+import {isDeepStrictEqual} from 'node:util';
 import {normalizeSdkUsage,usageFormat} from './normalize.js';
-import {sanitizeLocalUsageCache} from '../route-storage.js';
+import {sanitizeLocalUsageCache,sanitizeLocalUsageCalls} from '../route-storage.js';
 const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
 const empty = () => ({calls: 0, failed: 0, reportedCalls: 0, uncalibratedRecords:0, sdkSends:0,sdkCreates:0,sdkResumes:0,hostRetries:0,sdkInternalRetries:null,inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0});
 const fpFields=['updatedAt','lastModified','mtime','mtimeMs','eventCount','eventsCount','size','byteLength','lastEventTime','lastEventAt','lastEventId','lastSeq','seq','revision','version'];
@@ -86,11 +87,12 @@ export function aggregateCalls(calls, {now = Date.now(), periodStart, periodEnd}
     cycleStart: new Date(start).toISOString(), cycleSource: periodStart ? 'account' : 'calendar', cost: null};
 }
 
-export function createLocalReader(query, clock = Date.now, {loadCache = () => null, saveCache = () => {}} = {}) {
+export function createLocalReader(query, clock = Date.now, {loadCache = () => null, saveCache = () => {}, concurrency = 4} = {}) {
   const hydrated = sanitizeLocalUsageCache(loadCache());
-  const sessionCache = new Map(Object.entries(hydrated?.sessions ?? {}));
+  let sessionCache = new Map(Object.entries(hydrated?.sessions ?? {}));
+  const maxWorkers = Math.max(1, Number.isSafeInteger(concurrency) ? concurrency : 4);
   let diskUpdatedAt = hydrated?.updatedAt ?? null;
-  let cached, pending;
+  let cached, pending, dirty = false;
   const reader = {
     async get(account) {
       const cycle = account?.periodStart ?? '';
@@ -99,34 +101,63 @@ export function createLocalReader(query, clock = Date.now, {loadCache = () => nu
       pending = (async () => {
         const calls = []; let skippedSessions = 0;
         const records = await query.listSessions();
-        const nextSessions = new Map();
-        for (const record of records) {
+        const resolved = new Array(records.length);
+        const misses = [];
+        for (let i = 0; i < records.length; i++) {
+          const record = records[i];
           const id = record?.header?.id;
           const fp = sessionFingerprint(record);
           const hit = id && fp && sessionCache.get(id)?.fp === fp;
           if (hit) {
-            const sessionCalls = sessionCache.get(id).calls;
-            nextSessions.set(id, {fp, calls: sessionCalls});
-            calls.push(...sessionCalls);
-            continue;
-          }
-          try {
-            const sessionCalls = extractCalls(await query.readSession(id));
-            if (id) nextSessions.set(id, {fp, calls: sessionCalls});
-            calls.push(...sessionCalls);
-          } catch {
-            skippedSessions++;
-            if (id && sessionCache.has(id)) nextSessions.set(id, sessionCache.get(id));
+            resolved[i] = {id, fp, calls: sessionCache.get(id).calls, ok: true};
+          } else {
+            misses.push({index: i, id, fp});
           }
         }
-        sessionCache.clear();
-        for (const [id, entry] of nextSessions) sessionCache.set(id, entry);
+        if (misses.length) {
+          let cursor = 0;
+          const worker = async () => {
+            while (cursor < misses.length) {
+              const item = misses[cursor++];
+              try {
+                const sessionCalls = extractCalls(await query.readSession(item.id));
+                resolved[item.index] = {id: item.id, fp: item.fp, calls: sessionCalls, ok: true};
+              } catch {
+                resolved[item.index] = {id: item.id, fp: item.fp, ok: false};
+              }
+            }
+          };
+          await Promise.all(Array.from({length: Math.min(maxWorkers, misses.length)}, worker));
+        }
+        const nextSessions = new Map();
+        for (const item of resolved) {
+          if (item.ok) {
+            if (item.id) {
+              const previous = sessionCache.get(item.id);
+              // Missing fingerprints force a re-read. Compare only the fields that would be persisted.
+              const storedCalls = item.fp ? item.calls : sanitizeLocalUsageCalls(item.calls);
+              dirty ||= !previous || previous.fp !== item.fp ||
+                (!item.fp && !isDeepStrictEqual(previous.calls, storedCalls));
+              nextSessions.set(item.id, {fp: item.fp, calls: storedCalls});
+            }
+            calls.push(...item.calls);
+          } else {
+            skippedSessions++;
+            if (item.id && sessionCache.has(item.id)) nextSessions.set(item.id, sessionCache.get(item.id));
+          }
+        }
+        dirty ||= nextSessions.size !== sessionCache.size;
+        sessionCache = nextSessions;
         const nowTs = clock();
-        diskUpdatedAt = nowTs;
-        try {
-          const payload = sanitizeLocalUsageCache({version: 1, updatedAt: nowTs, sessions: Object.fromEntries(nextSessions)});
-          if (payload) saveCache(payload);
-        } catch {}
+        if (dirty) {
+          try {
+            const payload = sanitizeLocalUsageCache({version: 1, updatedAt: nowTs, sessions: Object.fromEntries(nextSessions)});
+            if (payload && await saveCache(payload) !== false) {
+              diskUpdatedAt = nowTs;
+              dirty = false;
+            }
+          } catch { /* Retry on the next scan even when the in-memory cache is current. */ }
+        }
         const data = {...aggregateCalls(calls, {now: nowTs, periodStart: account?.periodStart, periodEnd: account?.periodEnd}),
           scannedSessions: records.length - skippedSessions, skippedSessions, checkedAt: nowTs, error: null, scanning: false};
         cached = {cycle, checkedAt: nowTs, data};
