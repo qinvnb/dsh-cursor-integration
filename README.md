@@ -7,6 +7,7 @@
 <p align="center">通过 Cursor 官方 SDK 在 DeepSeek Harness（DSH）中使用 Cursor 模型。</p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/dsh-cursor-integration"><img src="https://img.shields.io/npm/v/dsh-cursor-integration" alt="npm 最新版本"></a>
   <a href="https://github.com/qinvnb/dsh-cursor-integration/releases/latest"><img src="https://img.shields.io/github/v/release/qinvnb/dsh-cursor-integration?color=2563eb" alt="GitHub 最新发布版本"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D24.9-339933" alt="Node.js >= 24.9">
   <img src="https://img.shields.io/badge/%40cursor%2Fsdk-1.5.3-111827" alt="@cursor/sdk 1.5.3">
@@ -14,8 +15,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/qinvnb/dsh-cursor-integration/releases/latest"><strong>↓ 下载最新版</strong></a> ·
-  <a href="#快速开始">快速开始</a> ·
+  <a href="#快速开始"><strong>通过 npm 安装</strong></a> ·
+  <a href="https://github.com/qinvnb/dsh-cursor-integration/releases/latest">下载 .tgz</a> ·
   <a href="#主要功能">主要功能</a> ·
   <a href="#配置参考">配置参考</a> ·
   <a href="#常见问题">常见问题</a> ·
@@ -45,12 +46,19 @@
 
 安装需要 Node.js 24.9+、DSH LLM 接口 `0.2.1-rc.3` 或更高版本，以及有权访问目标模型的 Cursor API Key。
 
-1. 从 [GitHub Releases](https://github.com/qinvnb/dsh-cursor-integration/releases/latest) 下载 `.tgz` 安装包。在 DSH 插件管理器中输入安装包的绝对路径并安装。
-2. 打开 **设置 → Cursor 集成**，填写账号名称和 API Key，点击 **保存并启用此账号**。配置其他账号时，先点击 **添加账号**。
-3. 展开 **模型目录**，点击 **获取模型目录**。添加需要的模型并保存，或选择 **跟随账号全部模型**。
-4. 在对话中选择 Cursor 模型，发送一条消息。收到回复后再追问一次，点击输入框下方的 **检查点**，查看本轮是否复用了原会话。
+### 通过 npm 安装（推荐）
 
-> 升级插件会保留本地账号缓存、会话历史和检查点。如果旧检查点与新版不兼容，插件可能会在下次追问时根据 DSH 历史重建会话。
+在 DSH 中打开 **插件 → 添加插件**，输入 npm 包名 [`dsh-cursor-integration`](https://www.npmjs.com/package/dsh-cursor-integration)，按提示完成安装。
+
+如果使用[桌面版自带的 `dsh` 命令](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#bundled-command-runtime)，请先启动一次 DSH 以初始化配置，然后**完全退出桌面端**。在终端运行以下命令，安装完成后重新打开 DSH。
+
+```sh
+dsh plugin --profile desktop add dsh-cursor-integration
+```
+
+### 其他安装方式
+
+从 [GitHub Releases](https://github.com/qinvnb/dsh-cursor-integration/releases/latest) 下载 **`.tgz` 安装包**，在 DSH 插件管理器中输入安装包的绝对路径并安装。
 
 <details>
 <summary>从源码构建安装包</summary>
@@ -63,9 +71,17 @@ npm run build
 npm pack
 ```
 
-将生成的 `dsh-cursor-integration-*.tgz` 按上面的步骤安装。
+在 DSH 插件管理器中输入生成的 `dsh-cursor-integration-*.tgz` 的绝对路径并安装。
 
 </details>
+
+### 配置并验证
+
+1. 打开 **设置 → Cursor 集成**，填写账号名称和 API Key，点击 **保存并启用此账号**。配置其他账号时，先点击 **添加账号**。
+2. 展开 **模型目录**，点击 **获取模型目录**。添加需要的模型并保存，或选择 **跟随账号全部模型**。
+3. 在对话中选择 Cursor 模型，发送一条消息。收到回复后再追问一次，点击输入框下方的 **检查点**，查看本轮是否复用了原会话。
+
+> 升级插件会保留本地账号缓存、会话历史和检查点。如果旧检查点与新版不兼容，插件可能会在下次追问时根据 DSH 历史重建会话。
 
 ## 上下文与会话恢复
 

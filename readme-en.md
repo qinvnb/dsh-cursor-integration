@@ -7,6 +7,7 @@
 <p align="center">Use Cursor models in DeepSeek Harness (DSH) through the official Cursor SDK.</p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/dsh-cursor-integration"><img src="https://img.shields.io/npm/v/dsh-cursor-integration" alt="Latest npm version"></a>
   <a href="https://github.com/qinvnb/dsh-cursor-integration/releases/latest"><img src="https://img.shields.io/github/v/release/qinvnb/dsh-cursor-integration?color=2563eb" alt="Latest GitHub release"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D24.9-339933" alt="Node.js >= 24.9">
   <img src="https://img.shields.io/badge/%40cursor%2Fsdk-1.5.3-111827" alt="@cursor/sdk 1.5.3">
@@ -14,8 +15,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/qinvnb/dsh-cursor-integration/releases/latest"><strong>↓ Download</strong></a> ·
-  <a href="#quick-start">Quick start</a> ·
+  <a href="#quick-start"><strong>Install from npm</strong></a> ·
+  <a href="https://github.com/qinvnb/dsh-cursor-integration/releases/latest">Download .tgz</a> ·
   <a href="#features">Features</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
@@ -45,12 +46,19 @@
 
 Requires Node.js 24.9+, DSH LLM `0.2.1-rc.3` or later, and a Cursor API key with access to your chosen models.
 
-1. Download the `.tgz` package from [GitHub Releases](https://github.com/qinvnb/dsh-cursor-integration/releases/latest). Enter its absolute path in the DSH plugin manager and install it.
-2. Open **Settings → Cursor Integration**. Enter an account name and API key, then save and enable the account. Use **Add account** to configure additional accounts.
-3. Refresh the model catalog. Save a selection of models or use all models available to the account.
-4. Select a Cursor model and send a message. After the first reply, ask a follow-up. The checkpoint indicator shows whether Cursor reused the session.
+### Install from npm (recommended)
 
-> Upgrades preserve cached account data, history, and checkpoints. Incompatible checkpoints may require a rebuild from DSH history.
+In DSH, open **Plugins → Add plugin**, enter the npm package name [`dsh-cursor-integration`](https://www.npmjs.com/package/dsh-cursor-integration), and follow the prompts.
+
+You can also use the [`dsh` command bundled with DSH Desktop](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#bundled-command-runtime). Launch Desktop once to initialize its profile, then **quit Desktop completely**. Run the following command in a terminal and reopen Desktop when it finishes.
+
+```sh
+dsh plugin --profile desktop add dsh-cursor-integration
+```
+
+### Other installation methods
+
+Download the **prebuilt `.tgz` package** from [GitHub Releases](https://github.com/qinvnb/dsh-cursor-integration/releases/latest). Enter its absolute path in the DSH plugin manager and install it.
 
 <details>
 <summary>Build from source</summary>
@@ -66,6 +74,14 @@ npm pack
 Install the generated `dsh-cursor-integration-*.tgz` in the DSH plugin manager using its absolute path.
 
 </details>
+
+### Configure and verify
+
+1. Open **Settings → Cursor Integration**. Enter an account name and API key, then save and enable the account. Use **Add account** to configure additional accounts.
+2. Refresh the model catalog. Save a selection of models or use all models available to the account.
+3. Select a Cursor model and send a message. After the first reply, ask a follow-up. The checkpoint indicator shows whether Cursor reused the session.
+
+> Upgrades preserve cached account data, history, and checkpoints. Incompatible checkpoints may require a rebuild from DSH history.
 
 ## Context and session recovery
 
